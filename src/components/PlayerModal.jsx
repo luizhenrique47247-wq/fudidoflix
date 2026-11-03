@@ -14,9 +14,17 @@ const PLAYER_APIS = {
     movie: (id, imdbId) => `https://superflixapi.fun/filme/${imdbId || id}`,
     tv: (id, s, e) => `https://superflixapi.fun/serie/${id}/${s}/${e}`
   },
-  bossplayer: {
-    movie: (id, imdbId) => `https://plenoflu.com/movie/${imdbId || id}`,
-    tv: (id, s, e) => `https://plenoflu.com/serie/${id}/${s}/${e}`
+  streambetter: {
+    movie: (id, imdbId) => `https://streambetter.lat/filme/${imdbId || id}`,
+    tv: (id, s, e) => `https://streambetter.lat/serie/${id}/${s}/${e}`
+  },
+  vidsrc: {
+    movie: (id, imdbId) => `https://vidsrc.sh/embed/movie/${imdbId || id}`,
+    tv: (id, s, e) => `https://vidsrc.sh/embed/tv/${id}/${s}/${e}`
+  },
+  autoembed: {
+    movie: (id) => `https://autoembed.co/movie/tmdb/${id}`,
+    tv: (id, s, e) => `https://autoembed.co/tv/tmdb/${id}-${s}-${e}`
   },
   viewplayer: {
     movie: (id, imdbId) => `https://viewplayer.online/filme/${imdbId || id}`,
@@ -24,26 +32,6 @@ const PLAYER_APIS = {
       const slug = getSeriesSlug(itemData);
       return slug ? `https://viewplayer.online/embed/${slug}/` : `https://autoembed.co/tv/tmdb/${id}-${s}-${e}`;
     }
-  },
-  autoembed: {
-    movie: (id) => `https://autoembed.co/movie/tmdb/${id}`,
-    tv: (id, s, e) => `https://autoembed.co/tv/tmdb/${id}-${s}-${e}`
-  },
-  warezcdn: {
-    movie: (id) => `https://warezcdn.site/filme/${id}`,
-    tv: (id, s, e) => `https://warezcdn.site/serie/${id}/${s}/${e}`
-  },
-  vidsrcme: {
-    movie: (id, imdbId) => `https://vidsrcme.ru/embed/movie?imdb=${imdbId || id}`,
-    tv: (id, s, e, imdbId) => `https://vidsrcme.ru/embed/tv?imdb=${imdbId || id}&season=${s}&episode=${e}`
-  },
-  embedmovies: {
-    movie: (id) => `https://myembed.biz/filme/${id}`,
-    tv: (id, s, e) => `https://myembed.biz/serie/${id}/${s}/${e}`
-  },
-  vidsrc: {
-    movie: (id) => `https://vidsrc.cc/v2/embed/movie/${id}`,
-    tv: (id, s, e) => `https://vidsrc.cc/v2/embed/tv/${id}/${s}/${e}`
   }
 };
 
@@ -228,22 +216,18 @@ export default function PlayerModal({ id, type: rawType, initialSeason, initialE
             {type === 'movie' ? (
               <>
                 <option value="superflix">⚡ Servidor 1: SuperFlix HD (Dublado PT-BR)</option>
-                <option value="bossplayer">👑 Servidor 2: Boss Player (HypeFlix Multi-Canais)</option>
-                <option value="viewplayer">🎬 Servidor 3: ViewPlayer (Padrão)</option>
-                <option value="autoembed">🌐 Servidor 4: AutoEmbed HD</option>
-                <option value="warezcdn">🇧🇷 Servidor 5: Warez (Dublado PT-BR)</option>
-                <option value="vidsrcme">🇺🇸 Servidor 6: VidSrc HD</option>
-                <option value="embedmovies">🇧🇷 Servidor 7: EmbedMovies (Dublado)</option>
+                <option value="streambetter">🔥 Servidor 2: StreamBetter (Dublado PT-BR)</option>
+                <option value="autoembed">🌐 Servidor 3: AutoEmbed HD (Multi-áudio)</option>
+                <option value="vidsrc">🇺🇸 Servidor 4: VidSrc HD (Legendado / Original)</option>
+                <option value="viewplayer">🎬 Servidor 5: ViewPlayer</option>
               </>
             ) : (
               <>
                 <option value="superflix">⚡ Servidor 1: SuperFlix HD (Dublado PT-BR)</option>
-                <option value="bossplayer">👑 Servidor 2: Boss Player (HypeFlix Multi-Canais)</option>
+                <option value="streambetter">🔥 Servidor 2: StreamBetter (Dublado PT-BR)</option>
                 <option value="autoembed">📺 Servidor 3: AutoEmbed HD (Padrão Séries)</option>
-                <option value="warezcdn">🇧🇷 Servidor 4: Warez (Dublado PT-BR)</option>
-                <option value="vidsrcme">🇺🇸 Servidor 5: VidSrc HD (Legendado)</option>
-                <option value="embedmovies">🇧🇷 Servidor 6: EmbedMovies (Dublado)</option>
-                <option value="vidsrc">🌐 Servidor 7: VidSrc CC</option>
+                <option value="vidsrc">🇺🇸 Servidor 4: VidSrc HD (Legendado / Original)</option>
+                <option value="viewplayer">🎬 Servidor 5: ViewPlayer</option>
               </>
             )}
           </select>

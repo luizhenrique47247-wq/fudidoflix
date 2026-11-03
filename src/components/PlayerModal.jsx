@@ -10,6 +10,14 @@ function getSeriesSlug(itemData) {
 }
 
 const PLAYER_APIS = {
+  superflix: {
+    movie: (id, imdbId) => `https://superflixapi.fun/filme/${imdbId || id}`,
+    tv: (id, s, e) => `https://superflixapi.fun/serie/${id}/${s}/${e}`
+  },
+  bossplayer: {
+    movie: (id, imdbId) => `https://plenoflu.com/movie/${imdbId || id}`,
+    tv: (id, s, e) => `https://plenoflu.com/serie/${id}/${s}/${e}`
+  },
   viewplayer: {
     movie: (id, imdbId) => `https://viewplayer.online/filme/${imdbId || id}`,
     tv: (id, s, e, imdbId, itemData) => {
@@ -21,13 +29,13 @@ const PLAYER_APIS = {
     movie: (id) => `https://autoembed.co/movie/tmdb/${id}`,
     tv: (id, s, e) => `https://autoembed.co/tv/tmdb/${id}-${s}-${e}`
   },
-  vidsrcme: {
-    movie: (id, imdbId) => `https://vidsrcme.ru/embed/movie?imdb=${imdbId || id}`,
-    tv: (id, s, e, imdbId) => `https://vidsrcme.ru/embed/tv?imdb=${imdbId || id}&season=${s}&episode=${e}`
-  },
   warezcdn: {
     movie: (id) => `https://warezcdn.site/filme/${id}`,
     tv: (id, s, e) => `https://warezcdn.site/serie/${id}/${s}/${e}`
+  },
+  vidsrcme: {
+    movie: (id, imdbId) => `https://vidsrcme.ru/embed/movie?imdb=${imdbId || id}`,
+    tv: (id, s, e, imdbId) => `https://vidsrcme.ru/embed/tv?imdb=${imdbId || id}&season=${s}&episode=${e}`
   },
   embedmovies: {
     movie: (id) => `https://myembed.biz/filme/${id}`,
@@ -41,8 +49,8 @@ const PLAYER_APIS = {
 
 export default function PlayerModal({ id, type: rawType, initialSeason, initialEpisode, itemData, resolvedStreamUrl, isTrailer, trailerKey, onClose, onPlayerClose }) {
   const type = rawType === 'anime' ? 'tv' : rawType;
-  // Default server: ViewPlayer for Movies, AutoEmbed for TV Series
-  const [server, setServer] = useState(type === 'tv' ? 'autoembed' : 'viewplayer');
+  // Default server: SuperFlix HD (Dublado) for both Movies and Series
+  const [server, setServer] = useState('superflix');
   const [imdbId, setImdbId] = useState(itemData?.imdb_id || (typeof id === 'string' && id.startsWith('tt') ? id : ''));
   const [currentSeason, setCurrentSeason] = useState(initialSeason || 1);
   const [currentEpisode, setCurrentEpisode] = useState(initialEpisode || 1);
@@ -102,7 +110,7 @@ export default function PlayerModal({ id, type: rawType, initialSeason, initialE
     if (resolvedStreamUrl && currentSeason === (initialSeason || 1) && currentEpisode === (initialEpisode || 1)) {
       setPlayerUrl(resolvedStreamUrl);
     } else {
-      const serverConfig = PLAYER_APIS[server] || PLAYER_APIS.viewplayer;
+      const serverConfig = PLAYER_APIS[server] || PLAYER_APIS.superflix || PLAYER_APIS.viewplayer;
       const targetId = imdbId || id;
 
       if (type === 'movie') {
@@ -219,19 +227,23 @@ export default function PlayerModal({ id, type: rawType, initialSeason, initialE
           >
             {type === 'movie' ? (
               <>
-                <option value="viewplayer">🎬 Servidor 1: ViewPlayer (Padrão Filmes)</option>
-                <option value="autoembed">🌐 Servidor 2: AutoEmbed HD</option>
-                <option value="warezcdn">🇧🇷 Servidor 3: Warez (Dublado PT-BR)</option>
-                <option value="vidsrcme">🇺🇸 Servidor 4: VidSrc HD</option>
-                <option value="embedmovies">🇧🇷 Servidor 5: EmbedMovies (Dublado)</option>
+                <option value="superflix">⚡ Servidor 1: SuperFlix HD (Dublado PT-BR)</option>
+                <option value="bossplayer">👑 Servidor 2: Boss Player (HypeFlix Multi-Canais)</option>
+                <option value="viewplayer">🎬 Servidor 3: ViewPlayer (Padrão)</option>
+                <option value="autoembed">🌐 Servidor 4: AutoEmbed HD</option>
+                <option value="warezcdn">🇧🇷 Servidor 5: Warez (Dublado PT-BR)</option>
+                <option value="vidsrcme">🇺🇸 Servidor 6: VidSrc HD</option>
+                <option value="embedmovies">🇧🇷 Servidor 7: EmbedMovies (Dublado)</option>
               </>
             ) : (
               <>
-                <option value="autoembed">📺 Servidor 1: AutoEmbed HD (Padrão Séries)</option>
-                <option value="warezcdn">🇧🇷 Servidor 2: Warez (Dublado PT-BR)</option>
-                <option value="vidsrcme">🇺🇸 Servidor 3: VidSrc HD (Legendado)</option>
-                <option value="embedmovies">🇧🇷 Servidor 4: EmbedMovies (Dublado)</option>
-                <option value="vidsrc">🌐 Servidor 5: VidSrc CC</option>
+                <option value="superflix">⚡ Servidor 1: SuperFlix HD (Dublado PT-BR)</option>
+                <option value="bossplayer">👑 Servidor 2: Boss Player (HypeFlix Multi-Canais)</option>
+                <option value="autoembed">📺 Servidor 3: AutoEmbed HD (Padrão Séries)</option>
+                <option value="warezcdn">🇧🇷 Servidor 4: Warez (Dublado PT-BR)</option>
+                <option value="vidsrcme">🇺🇸 Servidor 5: VidSrc HD (Legendado)</option>
+                <option value="embedmovies">🇧🇷 Servidor 6: EmbedMovies (Dublado)</option>
+                <option value="vidsrc">🌐 Servidor 7: VidSrc CC</option>
               </>
             )}
           </select>

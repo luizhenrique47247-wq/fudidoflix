@@ -1,142 +1,216 @@
 import React, { useState, useEffect } from 'react';
 import Hero from '../components/Hero';
 import MediaCarousel from '../components/MediaCarousel';
+import NetflixDropdown from '../components/NetflixDropdown';
+import SkeletonRow from '../components/SkeletonRow';
 import Browse from './Browse';
 import { fetchTMDB } from '../services/api';
-import { categories } from '../services/config';
-import { LayoutGrid, Layers, Loader2 } from 'lucide-react';
+import { categories, movieFilters, tvFilters } from '../services/config';
+import { LayoutGrid, Rows3 } from 'lucide-react';
 
-export default function CategoryPage({ type, title, onSelectMedia }) {
-  const [heroItem, setHeroItem] = useState(null);
+export default function CategoryPage({ type, title, onSelectMedia, heroPaused = false }) {
+  const [heroItems, setHeroItems] = useState([]);
   const [rowsData, setRowsData] = useState({});
   const [loading, setLoading] = useState(true);
-  const [viewMode, setViewMode] = useState('carousels'); // 'carousels' or 'grid'
+  const [viewMode, setViewMode] = useState('carousels'); // 'carousels' | 'grid'
+  const [selectedFilterName, setSelectedFilterName] = useState('Todos os Gêneros');
+  const [externalFilter, setExternalFilter] = useState(null);
 
   useEffect(() => {
+    setViewMode('carousels');
+    setSelectedFilterName('Todos os Gêneros');
+    setExternalFilter(null);
+  }, [type]);
+
+  useEffect(() => {
+    let cancelled = false;
+
     const loadData = async () => {
       setLoading(true);
-      setHeroItem(null);
+      setHeroItems([]);
       setRowsData({});
 
       const categoryList = categories[type] || categories.default;
       const typeForEndpoint = type === 'anime' ? 'tv' : type;
 
       try {
-        // Fetch Hero item for this type
         let heroEndpoint = `/trending/${typeForEndpoint}/day`;
         if (type === 'anime') {
           heroEndpoint = `/discover/tv?with_genres=16&with_keywords=210024&sort_by=popularity.desc`;
         }
 
         const heroData = await fetchTMDB(heroEndpoint);
-        if (heroData && heroData.results?.length > 0) {
-          const playable = heroData.results.filter(item => item.backdrop_path && item.overview);
-          const chosen = playable.length > 0 ? playable[Math.floor(Math.random() * playable.length)] : heroData.results[0];
-          setHeroItem(chosen);
+        if (cancelled) return;
+        if (heroData?.results?.length > 0) {
+          const playable = heroData.results.filter((item) => item.backdrop_path && item.overview);
+          setHeroItems((playable.length > 0 ? playable : heroData.results).slice(0, 5));
         }
 
-        // Fetch all category rows in parallel
         const fetchedRows = {};
-        const promises = categoryList.map(cat => fetchTMDB(cat.endpoint));
-        const results = await Promise.all(promises);
+        const results = await Promise.all(categoryList.map((cat) => fetchTMDB(cat.endpoint)));
+        if (cancelled) return;
 
         categoryList.forEach((cat, idx) => {
-          if (results[idx] && results[idx].results) {
-            fetchedRows[cat.title] = results[idx].results;
-          } else {
-            fetchedRows[cat.title] = [];
-          }
+          fetchedRows[cat.title] = results[idx]?.results || [];
         });
 
         setRowsData(fetchedRows);
       } catch (error) {
-        console.error(`Erro ao carregar dados da página ${title}:`, error);
+        if (!cancelled) {
+          console.error(`Erro ao carregar dados da página ${title}:`, error);
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     };
 
     loadData();
+    return () => {
+      cancelled = true;
+    };
   }, [type, title]);
 
   const categoryList = categories[type] || categories.default;
+  const rawFilters = type === 'movie' ? movieFilters : tvFilters;
+  const genreDropdownOptions = rawFilters.map((f) =>
+    f.type === 'divider'
+      ? { divider: true }
+      : {
+          value: f.name,
+          label: f.name,
+          filterType: f.type,
+          filterValue: f.value,
+          highlight: f.style === 'award'
+        }
+  );
 
-  return (
-    <div className="route-transition select-none min-h-screen relative">
-      {/* Clean Category Title Header (Top Left aligned with FUDIDO FLIX logo) */}
-      <div className="absolute top-20 left-4 md:left-16 z-30 flex items-center space-x-3 select-none pointer-events-none">
-        <div className="w-1.5 h-6 md:h-8 bg-[#E50914] rounded-full shadow-[0_0_14px_#E50914]"></div>
-        <h1 className="text-xl md:text-3xl font-black text-white uppercase tracking-wider drop-shadow-lg">
+  const handleHeaderGenreSelect = (val, opt) => {
+    setSelectedFilterName(val);
+    if (!opt || !opt.filterValue) {
+      setExternalFilter(null);
+      return;
+    }
+    setExternalFilter({
+      name: opt.label,
+      type: opt.filterType,
+      value: opt.filterValue
+    });
+    setViewMode('grid');
+  };
+
+  const handleCarouselItem = (id, mediaType, mode = 'info', data = null) => {
+    onSelectMedia(id, mediaType || type, mode, data);
+  };
+
+  // Official Netflix Category Sub-Header (scrolls naturally, NEVER fixed, NO mirror/blur!)
+  const SubHeader = (
+    <div
+      className={`flex flex-wrap items-center justify-between gap-4 px-4 md:px-14 z-30 ${
+        viewMode === 'carousels'
+          ? 'absolute top-16 md:top-[68px] left-0 right-0 pt-3 pb-4 pointer-events-none'
+          : 'pt-20 md:pt-24 pb-2 relative'
+      }`}
+    >
+      <div className="flex items-center gap-4 sm:gap-6 pointer-events-auto">
+        <h1 className="text-2xl sm:text-3xl md:text-4xl font-bold text-white tracking-tight drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]">
           {title}
         </h1>
+
+        {type !== 'anime' && viewMode === 'carousels' && (
+          <NetflixDropdown
+            value={selectedFilterName}
+            options={genreDropdownOptions}
+            onChange={handleHeaderGenreSelect}
+            placeholder="Gêneros"
+            columns={2}
+          />
+        )}
       </div>
 
-      {/* Discreet Mode Switcher (Top Right) */}
-      <div className="fixed top-20 right-4 md:right-12 z-40 flex items-center bg-zinc-950/80 backdrop-blur-md p-1 rounded-full border border-zinc-800/80 shadow-2xl">
+      {/* Official Netflix Dual View Switcher */}
+      <div className="flex items-center border border-white/30 bg-black/75 pointer-events-auto">
         <button
+          type="button"
           onClick={() => setViewMode('carousels')}
-          className={`flex items-center space-x-1 px-3 py-1 rounded-full text-xs font-extrabold transition-all cursor-pointer ${
+          className={`p-2 px-3 transition-colors cursor-pointer ${
             viewMode === 'carousels'
-              ? 'bg-[#E50914] text-white shadow-md'
+              ? 'bg-white/20 text-white'
               : 'text-zinc-400 hover:text-white'
           }`}
-          title="Ver Carrosséis Estilo Netflix"
+          title="Visualizar em Carrosséis"
+          aria-label="Visualizar em Carrosséis"
         >
-          <Layers className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Carrosséis</span>
+          <Rows3 className="w-4 h-4" />
         </button>
-
+        <div className="w-px h-5 bg-white/25" />
         <button
+          type="button"
           onClick={() => setViewMode('grid')}
-          className={`flex items-center space-x-1 px-3 py-1 rounded-full text-xs font-extrabold transition-all cursor-pointer ${
+          className={`p-2 px-3 transition-colors cursor-pointer ${
             viewMode === 'grid'
-              ? 'bg-[#E50914] text-white shadow-md'
+              ? 'bg-white/20 text-white'
               : 'text-zinc-400 hover:text-white'
           }`}
-          title="Ver Catálogo em Grid com Filtros"
+          title="Visualizar em Grade e Filtros"
+          aria-label="Visualizar em Grade e Filtros"
         >
-          <LayoutGrid className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Grid & Filtros</span>
+          <LayoutGrid className="w-4 h-4" />
         </button>
       </div>
+    </div>
+  );
+
+  return (
+    <div className="route-transition select-none min-h-screen relative bg-[#141414]">
+      {SubHeader}
 
       {viewMode === 'grid' ? (
-        <div className="pt-20">
-          <Browse 
+        <div className="pt-2">
+          <Browse
             type={type}
             title={title}
             onSelectMedia={onSelectMedia}
+            externalFilter={externalFilter}
+            hideHeaderTitle={true}
           />
         </div>
       ) : (
         <>
-          {/* Cinematic Hero Highlight */}
-          <Hero 
-            item={heroItem} 
+          <Hero
+            items={heroItems}
+            paused={heroPaused}
             onPlay={(id, mediaType, data) => onSelectMedia(id, mediaType || type, 'play', data)}
             onInfo={(id, mediaType) => onSelectMedia(id, mediaType || type, 'info')}
           />
 
-          {/* Carousels Container */}
-          <div className="-mt-20 md:-mt-24 relative z-20 pb-20 space-y-6 md:space-y-8">
+          <div className="-mt-16 md:-mt-28 relative z-20 pb-20 space-y-8 md:space-y-10">
             {loading ? (
-              <div className="flex flex-col items-center justify-center py-32 space-y-3">
-                <Loader2 className="w-10 h-10 text-[#E50914] animate-spin" />
-                <p className="text-zinc-400 font-medium text-sm">Carregando catálogo de {title}...</p>
+              <div className="space-y-10 pt-4">
+                <SkeletonRow variant="portrait" count={8} />
+                <SkeletonRow variant="portrait" count={8} />
+                <SkeletonRow variant="portrait" count={8} />
               </div>
             ) : (
-              categoryList.map(cat => {
+              categoryList.map((cat) => {
                 const items = rowsData[cat.title] || [];
                 if (items.length === 0) return null;
+                const rowType = cat.endpoint.includes('/movie')
+                  ? 'movie'
+                  : type === 'anime'
+                  ? 'tv'
+                  : type;
 
                 return (
                   <MediaCarousel
                     key={cat.title}
                     title={cat.title}
                     isTop10={cat.isTop10 || false}
+                    variant="portrait"
                     items={items}
-                    type={type === 'anime' ? 'tv' : type}
-                    onClickItem={(id, mediaType) => onSelectMedia(id, mediaType || type, 'info')}
+                    type={rowType}
+                    onClickItem={handleCarouselItem}
                   />
                 );
               })

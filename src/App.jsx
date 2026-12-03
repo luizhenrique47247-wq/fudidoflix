@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Navbar from './components/Navbar';
 import DetailsModal from './components/DetailsModal';
 import PlayerModal from './components/PlayerModal';
+import MediaCard from './components/MediaCard';
+import ToastContainer, { showToast } from './components/ToastContainer';
 import Login from './views/Login';
 import Home from './views/Home';
 import Browse from './views/Browse';
@@ -13,7 +15,7 @@ import Profiles from './views/Profiles';
 import * as Storage from './services/storageService';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth } from './services/firebase';
-import { ArrowLeft, Loader2, ArrowUp, Trash2, LogOut, History } from 'lucide-react';
+import { ArrowLeft, Loader2, ArrowUp, Trash2, LogOut, History, Search } from 'lucide-react';
 import { fetchTMDB, IMG_POSTER_URL } from './services/api';
 
 const INTRO_WATCHED_KEY = 'fudidoFlixIntroWatched';
@@ -23,13 +25,10 @@ export default function App() {
     sessionStorage.getItem('fudidoFlixAccess') === 'granted'
   );
   const [activeTab, setActiveTab] = useState('inicio');
-  const [introOpen, setIntroOpen] = useState(
-    !sessionStorage.getItem(INTRO_WATCHED_KEY)
-  );
+  const previousTabRef = useRef('inicio');
+  const [introOpen, setIntroOpen] = useState(!sessionStorage.getItem(INTRO_WATCHED_KEY));
   const [isAuthChecking, setIsAuthChecking] = useState(true);
-  const [activeProfile, setActiveProfile] = useState(
-    Storage.getActiveProfile()
-  );
+  const [activeProfile, setActiveProfile] = useState(Storage.getActiveProfile());
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -49,19 +48,21 @@ export default function App() {
   // Search, Actor, and Genre filter states
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
+  const [searchFilter, setSearchFilter] = useState('all'); // 'all' | 'movie' | 'tv'
   const [loadingSearch, setLoadingSearch] = useState(false);
+
   const [actorDetails, setActorDetails] = useState(null);
   const [actorCredits, setActorCredits] = useState([]);
   const [loadingActor, setLoadingActor] = useState(false);
-  const [genreFilter, setGenreFilter] = useState(null); // { id, name, type }
+  const [genreFilter, setGenreFilter] = useState(null);
 
   // Modal overlays states
-  const [detailsMedia, setDetailsMedia] = useState(null); // { id, type }
-  const [playerMedia, setPlayerMedia] = useState(null); // { id, type, season, episode, itemData, isTrailer, trailerKey }
+  const [detailsMedia, setDetailsMedia] = useState(null);
+  const [playerMedia, setPlayerMedia] = useState(null);
 
   // App confirm actions modals states
   const [confirmModal, setConfirmModal] = useState(null);
-  
+
   // Scroll back to top state
   const [showScrollTop, setShowScrollTop] = useState(false);
 
@@ -73,7 +74,6 @@ export default function App() {
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
-  // Reset intro watched flag and profile when user becomes unauthenticated
   useEffect(() => {
     if (!isAuthenticated) {
       sessionStorage.removeItem(INTRO_WATCHED_KEY);
@@ -83,102 +83,206 @@ export default function App() {
     }
   }, [isAuthenticated]);
 
-  // Run initial notifications syncing on access granted
+  // Sync real profile-scoped notifications (Love recs, new TV episodes, continue watching, daily trending)
+  const notifiedProfileToastRef = useRef('');
+
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || !activeProfile?.id) return;
+    let cancelled = false;
+
+    const syncLoveRecNotifications = () => {
+      const loveRecs = Storage.getLoveRecommendations() || [];
+      loveRecs.slice(0, 5).forEach((rec) => {
+        if (!rec || !rec.id) return;
+        const target = (rec.targetProfileName || 'Todos').trim().toLowerCase();
+        const myName = (activeProfile.name || '').trim().toLowerCase();
+        if (target === 'todos' || target === myName) {
+          const poster = rec.poster_path || rec.backdrop_path;
+          Storage.saveToInbox({
+            uniqueId: `love_${rec.uniqueId}`,
+            id: rec.id,
+            mediaType: rec.type === 'tv' || rec.type === 'movie' ? rec.type : 'movie',
+            tag: 'Indicação do Amor',
+            badgeColor: 'bg-pink-600',
+            title: rec.title || rec.name,
+            subtitle: rec.message
+              ? `"${rec.message}" — ${rec.senderName || 'Meu amor'}`
+              : `Recomendado por ${rec.senderName || 'Meu amor'}`,
+            timeAgo: 'Especial',
+            image: poster ? `${IMG_POSTER_URL}${poster}` : ''
+          });
+        }
+      });
+    };
 
     const runSync = async () => {
-      const lastCheck = Storage.getLastCheck();
       const now = new Date();
+      const todayStr = now.toISOString().split('T')[0];
 
-      if (!lastCheck) {
-        const fourHoursAgo = new Date(now.getTime() - 4 * 60 * 60 * 1000);
-        Storage.setLastCheck(fourHoursAgo.toISOString());
-        return;
+      // 1. Always reflect Indicações do Amor for the active profile
+      syncLoveRecNotifications();
+
+      // 2. Real daily TMDB "Em Alta Hoje" picks (1x/day per profile, without wiping unread items)
+      if (Storage.getLastDailyNotifDate() !== todayStr) {
+        try {
+          const trending = await fetchTMDB('/trending/all/day');
+          if (!cancelled && trending?.results?.length > 0) {
+            const picks = trending.results
+              .filter(
+                (t) => (t.media_type === 'movie' || t.media_type === 'tv') && t.poster_path
+              )
+              .slice(0, 2);
+
+            picks.reverse().forEach((item, idx) => {
+              Storage.saveToInbox({
+                uniqueId: `trending_${todayStr}_${item.id}`,
+                id: item.id,
+                mediaType: item.media_type,
+                tag: idx === picks.length - 1 ? 'Em Alta #1' : 'Destaque Hoje',
+                badgeColor: 'bg-amber-600',
+                title: item.title || item.name,
+                subtitle:
+                  item.media_type === 'tv'
+                    ? 'Série em alta hoje no catálogo'
+                    : 'Filme em alta hoje no catálogo',
+                timeAgo: 'Hoje',
+                image: `${IMG_POSTER_URL}${item.poster_path}`
+              });
+            });
+            Storage.setLastDailyNotifDate(todayStr);
+          }
+        } catch (err) {
+          console.warn('Erro ao buscar destaques para notificações:', err);
+        }
       }
 
-      const lastCheckDate = new Date(lastCheck);
-      const hoursDiff = (now.getTime() - lastCheckDate.getTime()) / (1000 * 60 * 60);
+      // 3. Throttled (every 4h) check for new episodes in Minha Lista + Continue Watching
+      const lastCheck = Storage.getLastCheck();
+      const lastCheckDate = lastCheck ? new Date(lastCheck) : null;
+      const hoursDiff = lastCheckDate
+        ? (now.getTime() - lastCheckDate.getTime()) / (1000 * 60 * 60)
+        : 999;
 
       if (hoursDiff >= 4) {
-        // Sync notifications
-        const myList = Storage.getMyList();
-        const tvList = myList.filter(item => item.type === 'tv' || item.media_type === 'tv');
-
-        if (tvList.length > 0) {
-          for (const series of tvList) {
-            try {
-              const details = await fetchTMDB(`/tv/${series.id}`);
-              if (details && details.last_episode_to_air && details.last_episode_to_air.air_date) {
-                const epDate = new Date(details.last_episode_to_air.air_date);
-                if (epDate > lastCheckDate) {
-                  const ep = details.last_episode_to_air;
-                  Storage.saveToInbox({
-                    type: 'new_ep',
-                    seriesId: details.id,
-                    seriesName: details.name,
-                    season: ep.season_number,
-                    episode: ep.episode_number,
-                    uniqueId: `${details.id}-S${ep.season_number}-E${ep.episode_number}`
-                  });
-                }
-              }
-            } catch (e) {
-              console.warn(e);
-            }
-          }
-        }
-
         const continueList = Storage.getContinueWatchingList();
-        const watchedEpisodes = Storage.getWatchedEpisodes();
-        const tvHistory = continueList.filter(h => h.type === 'tv' || h.media_type === 'tv');
+        const tvOrMovieHistory = continueList.filter(
+          (h) => h && h.id && (h.type === 'tv' || h.type === 'movie' || h.media_type === 'tv' || h.media_type === 'movie')
+        );
 
-        if (tvHistory.length > 0) {
-          const lastWatched = tvHistory[0];
-          const lastEp = watchedEpisodes.find(ep => ep.id === lastWatched.id);
-          if (lastEp) {
-            Storage.saveToInbox({
-              type: 'continue_watching',
-              seriesId: lastWatched.id,
-              seriesName: lastWatched.title,
-              season: lastEp.season,
-              episode: lastEp.episode + 1,
-              uniqueId: `continue-${lastWatched.id}`
-            });
-          }
-        }
-
-        if (myList.length > 0) {
-          const randomItem = myList[Math.floor(Math.random() * myList.length)];
+        if (tvOrMovieHistory.length > 0) {
+          const lastItem = tvOrMovieHistory[0];
+          const itemMediaType = lastItem.type || lastItem.media_type || 'movie';
+          const poster = lastItem.poster_path || lastItem.backdrop_path;
           Storage.saveToInbox({
-            type: 'my_list_reminder',
-            seriesId: randomItem.id,
-            seriesName: randomItem.title || randomItem.name,
-            itemType: randomItem.type || randomItem.media_type,
-            uniqueId: `reminder-${randomItem.id}`
+            uniqueId: `cw_${lastItem.id}_${todayStr}`,
+            id: lastItem.id,
+            mediaType: itemMediaType,
+            tag: 'Continue Assistindo',
+            badgeColor: 'bg-blue-600',
+            title: lastItem.title || lastItem.name,
+            subtitle:
+              itemMediaType === 'tv'
+                ? 'Retome o próximo episódio de onde parou'
+                : 'Continue assistindo de onde parou',
+            timeAgo: 'Recente',
+            image: poster ? `${IMG_POSTER_URL}${poster}` : ''
           });
         }
 
-        Storage.setLastCheck();
+        const myList = Storage.getMyList();
+        const tvList = myList
+          .filter((item) => item.type === 'tv' || item.media_type === 'tv')
+          .slice(0, 5);
+
+        const fourteenDaysAgo = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+        for (const series of tvList) {
+          if (cancelled) break;
+          try {
+            const details = await fetchTMDB(`/tv/${series.id}`);
+            const ep = details?.last_episode_to_air;
+            if (ep?.air_date) {
+              const epDate = new Date(ep.air_date);
+              if (epDate >= fourteenDaysAgo) {
+                const poster = details.poster_path || series.poster_path || details.backdrop_path;
+                Storage.saveToInbox({
+                  uniqueId: `ep_${details.id}_S${ep.season_number}E${ep.episode_number}`,
+                  id: details.id,
+                  mediaType: 'tv',
+                  tag: 'Novo Episódio',
+                  badgeColor: 'bg-[#E50914]',
+                  title: details.name,
+                  subtitle: `T${ep.season_number}:E${ep.episode_number} — ${ep.name || 'Disponível agora'}`,
+                  timeAgo: 'Recente',
+                  image: poster ? `${IMG_POSTER_URL}${poster}` : ''
+                });
+              }
+            }
+          } catch (e) {
+            console.warn(e);
+          }
+        }
+
+        Storage.setLastCheck(now.toISOString());
+      }
+
+      if (!cancelled && notifiedProfileToastRef.current !== activeProfile.id) {
+        const unreadCount = Storage.getInbox().length;
+        notifiedProfileToastRef.current = activeProfile.id;
+        if (unreadCount > 0) {
+          showToast(
+            unreadCount === 1
+              ? 'Você tem 1 novidade! Confira no sino.'
+              : `Você tem ${unreadCount} novidades! Confira no sino.`,
+            'info'
+          );
+        }
       }
     };
 
     runSync();
-  }, [isAuthenticated]);
+
+    const handleLoveUpdate = (e) => {
+      if (e.detail?.key === 'fudidoFlixLoveRecommendations') {
+        syncLoveRecNotifications();
+      }
+    };
+    window.addEventListener('fudidoFlixStorageUpdated', handleLoveUpdate);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('fudidoFlixStorageUpdated', handleLoveUpdate);
+    };
+  }, [isAuthenticated, activeProfile?.id]);
 
   const handleSkipIntro = () => {
     setIntroOpen(false);
     sessionStorage.setItem(INTRO_WATCHED_KEY, 'true');
   };
 
+  const navigateTab = (tabId) => {
+    if (tabId !== 'search') {
+      previousTabRef.current = tabId;
+    }
+    setActiveTab(tabId);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
   const handleSearch = async (query) => {
+    if (activeTab !== 'search') {
+      previousTabRef.current = activeTab;
+    }
     setSearchQuery(query);
+    setSearchFilter('all');
     setActiveTab('search');
     setLoadingSearch(true);
     try {
       const data = await fetchTMDB(`/search/multi?query=${encodeURIComponent(query)}`);
-      if (data && data.results) {
-        setSearchResults(data.results.filter(item => item.media_type !== 'person' && item.poster_path));
+      if (data?.results) {
+        setSearchResults(
+          data.results.filter(
+            (item) => item.media_type !== 'person' && (item.poster_path || item.backdrop_path)
+          )
+        );
       } else {
         setSearchResults([]);
       }
@@ -190,24 +294,48 @@ export default function App() {
     }
   };
 
+  const handleClearSearch = () => {
+    setSearchQuery('');
+    setSearchResults([]);
+    if (activeTab === 'search') {
+      setActiveTab(previousTabRef.current || 'inicio');
+    }
+  };
+
   const handleSelectActor = async (actorId, actorName) => {
     setActorDetails({ id: actorId, name: actorName });
     setActiveTab('actor');
     setLoadingActor(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     try {
-      const [movieData, tvData] = await Promise.all([
+      const [personInfo, movieData, tvData] = await Promise.all([
+        fetchTMDB(`/person/${actorId}`),
         fetchTMDB(`/person/${actorId}/movie_credits`),
         fetchTMDB(`/person/${actorId}/tv_credits`)
       ]);
-      const movieCast = (movieData?.cast || []).map(m => ({ ...m, media_type: 'movie' }));
-      const movieCrew = (movieData?.crew || []).map(m => ({ ...m, media_type: 'movie' }));
-      const tvCast = (tvData?.cast || []).map(t => ({ ...t, media_type: 'tv' }));
-      const tvCrew = (tvData?.crew || []).map(t => ({ ...t, media_type: 'tv' }));
+
+      if (personInfo) {
+        setActorDetails({
+          id: actorId,
+          name: personInfo.name || actorName,
+          profile_path: personInfo.profile_path,
+          known_for_department: personInfo.known_for_department,
+          biography: personInfo.biography
+        });
+      }
+
+      const movieCast = (movieData?.cast || []).map((m) => ({ ...m, media_type: 'movie' }));
+      const movieCrew = (movieData?.crew || []).map((m) => ({ ...m, media_type: 'movie' }));
+      const tvCast = (tvData?.cast || []).map((t) => ({ ...t, media_type: 'tv' }));
+      const tvCrew = (tvData?.crew || []).map((t) => ({ ...t, media_type: 'tv' }));
 
       const allCredits = [...movieCast, ...movieCrew, ...tvCast, ...tvCrew];
-      // De-duplicate credits
-      const unique = [...new Map(allCredits.map(item => [item['id'], item])).values()];
-      const sorted = unique.filter(item => item.poster_path).sort((a, b) => b.popularity - a.popularity);
+      const unique = [
+        ...new Map(allCredits.map((item) => [`${item.media_type}-${item.id}`, item])).values()
+      ];
+      const sorted = unique
+        .filter((item) => item.poster_path)
+        .sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
       setActorCredits(sorted);
     } catch (e) {
       console.error(e);
@@ -220,29 +348,48 @@ export default function App() {
   const handleSelectGenre = (genreId, genreName, type) => {
     setGenreFilter({ id: genreId, name: genreName, type });
     setActiveTab('genre');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handlePlayMedia = (id, type, season = null, episode = null, itemData = null, resolvedStreamUrl = null) => {
-    setPlayerMedia({ id, type, season, episode, itemData, resolvedStreamUrl, isTrailer: false });
+  const handlePlayMedia = (
+    id,
+    type,
+    season = null,
+    episode = null,
+    itemData = null,
+    resolvedStreamUrl = null
+  ) => {
+    setPlayerMedia({
+      id,
+      type,
+      season,
+      episode,
+      itemData,
+      resolvedStreamUrl,
+      isTrailer: false
+    });
   };
 
   const handlePlayTrailer = async (id, type) => {
     const endpoint = type === 'movie' ? `/movie/${id}/videos` : `/tv/${id}/videos`;
     try {
       const data = await fetchTMDB(endpoint);
-      if (data && data.results?.length > 0) {
-        const trailers = data.results.filter(v => v.site === 'YouTube' && v.type === 'Trailer');
-        let official = trailers.find(t => t.official && (t.iso_639_1 === 'pt' || t.iso_639_1 === 'en'));
-        if (!official) official = trailers.find(t => t.official);
+      if (data?.results?.length > 0) {
+        const trailers = data.results.filter((v) => v.site === 'YouTube' && v.type === 'Trailer');
+        let official = trailers.find(
+          (t) => t.official && (t.iso_639_1 === 'pt' || t.iso_639_1 === 'en')
+        );
+        if (!official) official = trailers.find((t) => t.official);
         if (!official) official = trailers[0];
 
         const targetKey = official ? official.key : data.results[0].key;
         setPlayerMedia({ id, type, isTrailer: true, trailerKey: targetKey });
       } else {
-        alert("Nenhum trailer encontrado para este título.");
+        showToast('Nenhum trailer encontrado para este título.', 'error');
       }
     } catch (e) {
       console.error(e);
+      showToast('Erro ao buscar trailer.', 'error');
     }
   };
 
@@ -253,7 +400,6 @@ export default function App() {
     setIntroOpen(true);
   };
 
-  // Confirm Modal Executions
   const triggerConfirmModal = (title, msg, action) => {
     setConfirmModal({ title, msg, action });
   };
@@ -265,10 +411,14 @@ export default function App() {
 
     if (action === 'clearList') {
       Storage.clearMyList();
-      window.location.reload();
+      window.dispatchEvent(new CustomEvent('fudidoFlixStorageUpdated', { detail: { key: 'MyList' } }));
+      showToast('Sua lista foi limpa.', 'info');
     } else if (action === 'clearHistory') {
       Storage.clearAllHistory();
-      window.location.reload();
+      window.dispatchEvent(
+        new CustomEvent('fudidoFlixStorageUpdated', { detail: { key: 'WatchedHistory' } })
+      );
+      showToast('Histórico de exibição limpo.', 'info');
     } else if (action === 'logout') {
       signOut(auth).catch(console.error);
       sessionStorage.removeItem('fudidoFlixAccess');
@@ -280,12 +430,28 @@ export default function App() {
     }
   };
 
+  const handleMediaSelection = (id, type, mode = 'info', data = null) => {
+    const cleanType = type === 'anime' ? 'tv' : type;
+    if (mode === 'play') {
+      handlePlayMedia(
+        id,
+        cleanType,
+        cleanType === 'tv' ? 1 : null,
+        cleanType === 'tv' ? 1 : null,
+        data
+      );
+    } else {
+      setDetailsMedia({ id, type: cleanType });
+    }
+  };
+
   if (isAuthChecking) {
     return (
-      <div className="min-h-screen bg-black flex flex-col items-center justify-center text-white font-sans">
-        <Loader2 className="w-10 h-10 animate-spin text-[#E50914] mb-3" />
-        <span className="text-xs font-black uppercase tracking-widest text-zinc-400">
-          Verificando Sessão Firebase...
+      <div className="min-h-screen bg-[#141414] flex flex-col items-center justify-center text-white font-sans">
+        <span className="font-brand text-4xl text-[#E50914] tracking-wider mb-6">FUDIDOFLIX</span>
+        <Loader2 className="w-8 h-8 animate-spin text-[#E50914] mb-3" />
+        <span className="text-xs font-medium tracking-widest uppercase text-zinc-400">
+          Conectando...
         </span>
       </div>
     );
@@ -293,22 +459,22 @@ export default function App() {
 
   if (!isAuthenticated) {
     return (
-      <Login 
+      <Login
         onLoginSuccess={() => {
           setIsAuthenticated(true);
           Storage.initFirestoreSync();
-        }} 
+        }}
       />
     );
   }
 
   if (!activeProfile) {
     return (
-      <Profiles 
+      <Profiles
         onSelectProfile={(profile) => {
           Storage.setActiveProfileId(profile.id);
           setActiveProfile(profile);
-        }} 
+        }}
       />
     );
   }
@@ -316,194 +482,321 @@ export default function App() {
   if (introOpen) {
     return (
       <div id="intro-modal" className="fixed inset-0 z-[200] bg-black select-none">
-        <video 
-          id="intro-video" 
-          className="w-full h-full object-cover" 
-          autoPlay 
-          muted 
+        <video
+          id="intro-video"
+          className="w-full h-full object-cover"
+          autoPlay
+          muted
           playsInline
           onEnded={handleSkipIntro}
           onError={handleSkipIntro}
         >
           <source src="./mQfvVxg.mp4" type="video/mp4" />
         </video>
-        <button 
-          onClick={handleSkipIntro} 
-          className="absolute bottom-10 right-10 z-[201] flex items-center px-6 py-3 bg-black/60 hover:bg-black/90 border border-zinc-800 text-white font-bold rounded-xl transition-all cursor-pointer shadow-2xl backdrop-blur-md"
+        <button
+          type="button"
+          onClick={handleSkipIntro}
+          className="absolute bottom-8 right-8 sm:bottom-12 sm:right-12 z-[201] px-6 py-2.5 bg-black/60 hover:bg-black/85 border border-white/60 hover:border-white text-white text-sm font-bold rounded-[4px] transition-all cursor-pointer backdrop-blur-md shadow-xl"
         >
-          Pular Abertura
+          Pular abertura
         </button>
       </div>
     );
   }
 
+  const filteredSearchResults = searchResults.filter((item) => {
+    if (searchFilter === 'all') return true;
+    return item.media_type === searchFilter;
+  });
+
   return (
-    <div className="min-h-screen bg-zinc-950 text-white flex flex-col font-sans select-none">
-      <Navbar 
-        activeTab={activeTab} 
-        setActiveTab={setActiveTab} 
+    <div className="min-h-screen bg-[#141414] text-white flex flex-col font-sans select-none">
+      <Navbar
+        activeTab={activeTab}
+        setActiveTab={navigateTab}
         onSearch={handleSearch}
-        onClearList={() => triggerConfirmModal('Limpar Lista', 'Deseja remover TODOS os itens da sua lista?', 'clearList')}
-        onClearHistory={() => triggerConfirmModal('Limpar Histórico', 'Deseja limpar TODO o seu histórico de exibição?', 'clearHistory')}
-        onLogout={() => triggerConfirmModal('Deslogar', 'Deseja sair da sua sessão?', 'logout')}
+        onClearSearch={handleClearSearch}
+        onClearList={() =>
+          triggerConfirmModal(
+            'Limpar Minha Lista',
+            'Deseja remover todos os títulos salvos na sua lista?',
+            'clearList'
+          )
+        }
+        onClearHistory={() =>
+          triggerConfirmModal(
+            'Limpar Histórico',
+            'Deseja apagar todo o seu histórico de exibição?',
+            'clearHistory'
+          )
+        }
+        onLogout={() =>
+          triggerConfirmModal('Sair da FudidoFlix', 'Deseja encerrar a sua sessão atual?', 'logout')
+        }
         activeProfile={activeProfile}
         onChangeProfile={handleChangeProfile}
         openDetails={(id, type) => setDetailsMedia({ id, type })}
       />
 
-      <main className="flex-1">
+      <main className={activeTab === 'sorte' ? 'flex-1 md:h-screen md:overflow-hidden' : 'flex-1'}>
         {activeTab === 'inicio' && (
-          <Home 
-            onSelectMedia={(id, type, mode, data) => {
-              setDetailsMedia({ id, type });
-            }}
+          <Home
+            onSelectMedia={handleMediaSelection}
+            heroPaused={Boolean(detailsMedia || playerMedia)}
           />
         )}
 
         {(activeTab === 'tv' || activeTab === 'movie' || activeTab === 'anime') && (
-          <CategoryPage 
+          <CategoryPage
             type={activeTab}
-            title={activeTab === 'tv' ? 'Séries' : (activeTab === 'movie' ? 'Filmes' : 'Animes')}
-            onSelectMedia={(id, type, mode, data) => {
-              if (mode === 'play') {
-                handlePlayMedia(id, type, null, null, data);
-              } else {
-                setDetailsMedia({ id, type: type === 'anime' ? 'tv' : type });
-              }
-            }}
+            title={activeTab === 'tv' ? 'Séries' : activeTab === 'movie' ? 'Filmes' : 'Animes'}
+            onSelectMedia={handleMediaSelection}
+            heroPaused={Boolean(detailsMedia || playerMedia)}
           />
         )}
 
         {activeTab === 'minha-lista' && (
-          <MinhaLista 
-            onSelectMedia={(id, type) => setDetailsMedia({ id, type })}
+          <MinhaLista
+            onSelectMedia={handleMediaSelection}
+            onExplore={() => navigateTab('inicio')}
           />
         )}
 
         {activeTab === 'historico' && (
-          <Historico 
-            onSelectMedia={(id, type) => setDetailsMedia({ id, type })}
+          <Historico
+            onSelectMedia={handleMediaSelection}
+            onExplore={() => navigateTab('inicio')}
           />
         )}
 
         {activeTab === 'sorte' && (
-          <Sorte 
+          <Sorte
             openDetails={(id, type) => setDetailsMedia({ id, type })}
-            openPlayer={(id, type) => handlePlayMedia(id, type, type === 'tv' ? 1 : null, type === 'tv' ? 1 : null)}
+            openPlayer={(id, type, data = null) =>
+              handlePlayMedia(id, type, type === 'tv' ? 1 : null, type === 'tv' ? 1 : null, data)
+            }
           />
         )}
 
-        {/* Dynamic Search view results */}
+        {/* Live Search View */}
         {activeTab === 'search' && (
-          <div className="pt-18 px-4 md:px-16 pb-20 route-transition">
-            <h2 className="text-3xl font-black mb-8 select-text">Resultados para "{searchQuery}"</h2>
-            {loadingSearch ? (
-              <div className="flex items-center justify-center py-20">
-                <Loader2 className="w-8 h-8 text-[#E50914] animate-spin mr-2" />
-                <span className="text-zinc-500 font-semibold text-sm">Pesquisando catálogo...</span>
+          <div className="pt-24 px-4 md:px-14 pb-20 route-transition min-h-[80vh]">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-8 border-b border-white/10 pb-5">
+              <div>
+                <p className="text-xs text-zinc-400 uppercase tracking-wider font-semibold mb-1">
+                  Resultados da busca
+                </p>
+                <h2 className="text-2xl sm:text-3xl font-bold text-white select-text">
+                  "{searchQuery}"
+                </h2>
               </div>
-            ) : searchResults.length === 0 ? (
-              <p className="text-zinc-500 font-medium">Nenhum resultado encontrado.</p>
+
+              {searchResults.length > 0 && (
+                <div className="flex items-center gap-1.5 bg-[#1d1d21] p-1 rounded-[4px] border border-white/10 self-start sm:self-auto">
+                  {[
+                    { id: 'all', label: 'Todos' },
+                    { id: 'movie', label: 'Filmes' },
+                    { id: 'tv', label: 'Séries' }
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setSearchFilter(tab.id)}
+                      className={`px-3 py-1.5 rounded-[3px] text-xs font-semibold transition-colors cursor-pointer ${
+                        searchFilter === tab.id
+                          ? 'bg-white text-black font-bold'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {loadingSearch ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
+                {Array.from({ length: 12 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="w-full aspect-[2/3] rounded-[4px] bg-zinc-900 skeleton-shimmer border border-white/5"
+                  />
+                ))}
+              </div>
+            ) : filteredSearchResults.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-24 text-center">
+                <Search className="w-10 h-10 text-zinc-600 mb-3" />
+                <p className="text-zinc-300 font-semibold mb-1">
+                  Nenhum resultado encontrado para "{searchQuery}".
+                </p>
+                <p className="text-zinc-500 text-sm">
+                  Tente outro título, nome de ator ou gênero.
+                </p>
+              </div>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                {searchResults.map(item => (
-                  <div 
-                    key={item.id}
-                    onClick={() => setDetailsMedia({ id: item.id, type: item.media_type })}
-                    className="poster-grid-wrapper relative cursor-pointer rounded-lg overflow-hidden border border-zinc-800/10 group shadow-md"
-                  >
-                    <img 
-                      src={`${IMG_POSTER_URL}${item.poster_path}`} 
-                      className="w-full h-auto aspect-[2/3] object-cover transition-transform group-hover:scale-105" 
-                      alt=""
-                    />
-                    <div className="poster-title-overlay absolute inset-0 bg-gradient-to-t from-black via-black/85 to-transparent p-4 flex flex-col justify-end text-center opacity-0 group-hover:opacity-100 transition-opacity duration-300 pointer-events-none">
-                      <span className="text-white text-xs font-bold leading-tight line-clamp-2">{item.title || item.name}</span>
-                    </div>
-                  </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
+                {filteredSearchResults.map((item) => (
+                  <MediaCard
+                    key={`${item.id}-${item.media_type}`}
+                    item={item}
+                    type={item.media_type}
+                    variant="portrait"
+                    onClick={handleMediaSelection}
+                  />
                 ))}
               </div>
             )}
           </div>
         )}
 
-        {/* Dynamic Actor Credits Filmography View */}
+        {/* Actor Filmography View */}
         {activeTab === 'actor' && actorDetails && (
-          <div className="pt-18 px-4 md:px-16 pb-20 route-transition">
-            <button 
-              onClick={() => setActiveTab('inicio')}
-              className="flex items-center space-x-2 text-zinc-400 hover:text-white mb-6 font-bold text-sm cursor-pointer"
+          <div className="pt-24 px-4 md:px-14 pb-20 route-transition min-h-[80vh]">
+            <button
+              type="button"
+              onClick={() => navigateTab('inicio')}
+              className="inline-flex items-center gap-2 text-zinc-400 hover:text-white mb-6 font-semibold text-sm cursor-pointer transition-colors"
             >
-              <ArrowLeft className="w-5 h-5" /> <span>Voltar</span>
+              <ArrowLeft className="w-4 h-4" /> <span>Voltar ao início</span>
             </button>
-            <h2 className="text-3xl font-black mb-8 select-text">Filmografia de {actorDetails.name}</h2>
+
+            <div className="flex items-center gap-4 sm:gap-6 mb-8 pb-6 border-b border-white/10">
+              {actorDetails.profile_path && (
+                <img
+                  src={`${IMG_POSTER_URL}${actorDetails.profile_path}`}
+                  alt={actorDetails.name}
+                  className="w-16 h-16 sm:w-20 sm:h-20 rounded-full object-cover border-2 border-white/20 shrink-0"
+                />
+              )}
+              <div>
+                <p className="text-xs text-zinc-400 uppercase tracking-wider font-semibold mb-0.5">
+                  {actorDetails.known_for_department || 'Filmografia'}
+                </p>
+                <h2 className="text-2xl sm:text-4xl font-bold text-white select-text">
+                  {actorDetails.name}
+                </h2>
+                {!loadingActor && (
+                  <p className="text-xs text-zinc-400 mt-1">
+                    {actorCredits.length} {actorCredits.length === 1 ? 'título' : 'títulos'} encontrados
+                  </p>
+                )}
+              </div>
+            </div>
+
             {loadingActor ? (
-              <div className="flex items-center justify-center py-20">
-                <Loader2 className="w-8 h-8 text-[#E50914] animate-spin mr-2" />
-                <span className="text-zinc-500 font-semibold">Resgatando créditos...</span>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
+                {Array.from({ length: 12 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="w-full aspect-[2/3] rounded-[4px] bg-zinc-900 skeleton-shimmer border border-white/5"
+                  />
+                ))}
               </div>
             ) : actorCredits.length === 0 ? (
-              <p className="text-zinc-500 font-medium">Nenhuma produção registrada.</p>
+              <p className="text-zinc-400 font-medium">Nenhuma produção registrada.</p>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                {actorCredits.map(item => (
-                  <div 
-                    key={item.id}
-                    onClick={() => setDetailsMedia({ id: item.id, type: item.media_type })}
-                    className="poster-grid-wrapper relative cursor-pointer rounded-lg overflow-hidden border border-zinc-800/10 group shadow-md"
-                  >
-                    <img 
-                      src={`${IMG_POSTER_URL}${item.poster_path}`} 
-                      className="w-full h-auto aspect-[2/3] object-cover transition-transform group-hover:scale-105" 
-                      alt=""
-                    />
-                    <div className="poster-title-overlay absolute inset-0 bg-gradient-to-t from-black via-black/85 to-transparent p-4 flex flex-col justify-end text-center opacity-0 group-hover:opacity-100 transition-opacity duration-300 pointer-events-none">
-                      <span className="text-white text-xs font-bold leading-tight line-clamp-2">{item.title || item.name}</span>
-                    </div>
-                  </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
+                {actorCredits.map((item) => (
+                  <MediaCard
+                    key={`${item.id}-${item.media_type}`}
+                    item={item}
+                    type={item.media_type}
+                    variant="portrait"
+                    onClick={handleMediaSelection}
+                  />
                 ))}
               </div>
             )}
           </div>
         )}
 
-        {/* Dynamic Genre Filter View */}
+        {/* Genre Filter View */}
         {activeTab === 'genre' && genreFilter && (
-          <div className="pt-18 px-4 md:px-16 pb-20 route-transition">
-            <button 
-              onClick={() => setActiveTab('inicio')}
-              className="flex items-center space-x-2 text-zinc-400 hover:text-white mb-6 font-bold text-sm cursor-pointer"
+          <div className="pt-20 px-4 md:px-14 pb-20 route-transition">
+            <button
+              type="button"
+              onClick={() => navigateTab('inicio')}
+              className="inline-flex items-center gap-2 text-zinc-400 hover:text-white mt-4 mb-2 font-semibold text-sm cursor-pointer transition-colors"
             >
-              <ArrowLeft className="w-5 h-5" /> <span>Voltar</span>
+              <ArrowLeft className="w-4 h-4" /> <span>Voltar ao início</span>
             </button>
-            <Browse 
+            <Browse
               type={genreFilter.type}
               title={`${genreFilter.type === 'movie' ? 'Filmes' : 'Séries'} de ${genreFilter.name}`}
-              onSelectMedia={(id, type) => setDetailsMedia({ id, type })}
+              onSelectMedia={handleMediaSelection}
               initialGenre={genreFilter.id}
             />
           </div>
         )}
       </main>
 
-      <footer className="text-center text-[#E50914] text-xs font-black py-8 border-t border-zinc-900 select-none">
-        Você chegou ao fim! FUDIDOFLIX © {new Date().getFullYear()}
-      </footer>
+      {/* Minimalist Netflix Footer (hidden on zero-scroll Central da Sorte) */}
+      {activeTab !== 'sorte' && (
+        <footer className="border-t border-white/10 bg-[#141414] px-4 md:px-14 py-10 text-zinc-500 text-xs select-none">
+        <div className="max-w-5xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <span className="font-brand text-xl text-[#E50914] tracking-wider">FUDIDOFLIX</span>
+            <span>•</span>
+            <span>Catálogo TMDB • © {new Date().getFullYear()}</span>
+          </div>
 
-      {/* Floating Scroll back to top Button */}
-      {showScrollTop && (
-        <button 
+          <div className="flex flex-wrap items-center gap-5 text-zinc-400">
+            <button
+              type="button"
+              onClick={() => navigateTab('inicio')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Início
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTab('tv')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Séries
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTab('movie')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Filmes
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTab('minha-lista')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Minha lista
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTab('sorte')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Central da Sorte
+            </button>
+          </div>
+        </div>
+      </footer>
+      )}
+
+      {/* Floating Scroll to Top Button */}
+      {showScrollTop && activeTab !== 'sorte' && (
+        <button
+          type="button"
           onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-          className="fixed bottom-6 right-6 z-50 p-3.5 bg-[#E50914] rounded-full text-white cursor-pointer hover:bg-red-700 active:scale-95 transition-all shadow-xl shadow-red-500/10 border border-red-500/20"
+          className="fixed bottom-6 right-6 z-40 p-3 bg-[#1f1f24]/90 hover:bg-[#E50914] rounded-full text-white cursor-pointer active:scale-95 transition-all shadow-xl border border-white/15 backdrop-blur-md"
           aria-label="Voltar ao topo"
         >
-          <ArrowUp className="w-6 h-6 stroke-[2.5]" />
+          <ArrowUp className="w-5 h-5" />
         </button>
       )}
 
       {/* Details Modal Overlay */}
       {detailsMedia && (
-        <DetailsModal 
+        <DetailsModal
           id={detailsMedia.id}
           type={detailsMedia.type}
           onClose={() => setDetailsMedia(null)}
@@ -517,7 +810,7 @@ export default function App() {
 
       {/* Player Modal Overlay */}
       {playerMedia && (
-        <PlayerModal 
+        <PlayerModal
           id={playerMedia.id}
           type={playerMedia.type}
           initialSeason={playerMedia.season}
@@ -528,38 +821,43 @@ export default function App() {
           trailerKey={playerMedia.trailerKey}
           onClose={() => setPlayerMedia(null)}
           onPlayerClose={() => {
-            // Trigger refresh logic on closing player
-            if (activeTab === 'inicio') {
-              // Row re-trigger refresh
-              window.location.reload();
-            }
+            window.dispatchEvent(
+              new CustomEvent('fudidoFlixStorageUpdated', { detail: { key: 'WatchedHistory' } })
+            );
           }}
         />
       )}
 
-      {/* General App Confirmation Dialog Modal */}
+      {/* Unified App Confirmation Dialog Modal */}
       {confirmModal && (
-        <div className="fixed inset-0 z-[150] confirmation-backdrop flex items-center justify-center p-4">
-          <div className="absolute inset-0 bg-black/60" onClick={() => setConfirmModal(null)}></div>
-          <div className="bg-[#181818] border border-zinc-800 rounded-2xl shadow-2xl w-full max-w-sm p-6 z-10 animate-scale-up">
-            <h4 className="text-xl font-bold text-white mb-3 flex items-center gap-2">
-              {confirmModal.action === 'logout' ? <LogOut className="w-5 h-5 text-red-500" /> : 
-               (confirmModal.action === 'clearList' ? <Trash2 className="w-5 h-5 text-red-500" /> : <History className="w-5 h-5 text-red-500" />)}
-              {confirmModal.title}
+        <div className="fixed inset-0 z-[150] details-modal-backdrop flex items-center justify-center p-4 animate-fade-in">
+          <div className="absolute inset-0" onClick={() => setConfirmModal(null)} />
+          <div className="bg-[#181818] border border-white/15 rounded-xl shadow-[0_25px_70px_rgba(0,0,0,0.95)] w-full max-w-sm p-6 z-10 animate-scale-up">
+            <h4 className="text-lg font-bold text-white mb-2 flex items-center gap-2.5">
+              {confirmModal.action === 'logout' ? (
+                <LogOut className="w-5 h-5 text-[#E50914]" />
+              ) : confirmModal.action === 'clearList' ? (
+                <Trash2 className="w-5 h-5 text-[#E50914]" />
+              ) : (
+                <History className="w-5 h-5 text-[#E50914]" />
+              )}
+              <span>{confirmModal.title}</span>
             </h4>
             <p className="text-zinc-400 text-sm mb-6 leading-relaxed select-text">
               {confirmModal.msg}
             </p>
-            <div className="flex justify-end space-x-3">
-              <button 
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
                 onClick={() => setConfirmModal(null)}
-                className="px-5 py-2.5 bg-zinc-800 text-white font-bold rounded-lg hover:bg-zinc-700 transition-colors text-sm cursor-pointer border border-zinc-700/40"
+                className="px-4 py-2 bg-transparent hover:bg-white/10 text-zinc-300 hover:text-white font-semibold rounded-[4px] border border-white/20 transition-colors text-xs sm:text-sm cursor-pointer"
               >
                 Cancelar
               </button>
-              <button 
+              <button
+                type="button"
                 onClick={executeConfirmAction}
-                className="px-5 py-2.5 bg-[#E50914] text-white font-bold rounded-lg hover:bg-red-700 transition-colors text-sm cursor-pointer shadow-lg shadow-red-500/10"
+                className="px-5 py-2 bg-[#E50914] hover:bg-[#c11119] text-white font-bold rounded-[4px] transition-colors text-xs sm:text-sm cursor-pointer"
               >
                 Confirmar
               </button>
@@ -567,6 +865,9 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Global Toast Notifications */}
+      <ToastContainer />
     </div>
   );
 }

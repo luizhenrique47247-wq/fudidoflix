@@ -1,17 +1,38 @@
 import React, { useState, useEffect, useRef } from 'react';
 import MediaCard from '../components/MediaCard';
+import NetflixDropdown from '../components/NetflixDropdown';
 import { fetchTMDB } from '../services/api';
 import { movieFilters, tvFilters, sortByOptions } from '../services/config';
-import { Loader2 } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 
-export default function Browse({ type, title, onSelectMedia, initialGenre }) {
+const QUICK_CHIPS = [
+  { label: 'Todos', filterType: 'reset', value: '' },
+  { label: 'Netflix', filterType: 'provider', value: '8' },
+  { label: 'Prime Video', filterType: 'provider', value: '9' },
+  { label: 'Max', filterType: 'provider', value: '1899' },
+  { label: 'Disney+', filterType: 'provider', value: '337' },
+  { label: 'Ação', filterType: 'genre', movieVal: '28', tvVal: '10759' },
+  { label: 'Comédia', filterType: 'genre', movieVal: '35', tvVal: '35' },
+  { label: 'Suspense', filterType: 'genre', movieVal: '53', tvVal: '9648' },
+  { label: 'Terror', tvLabel: 'Sci-Fi & Fantasia', filterType: 'genre', movieVal: '27', tvVal: '10765' },
+  { label: 'Brasileiros', filterType: 'country', value: 'BR' }
+];
+
+export default function Browse({
+  type,
+  title,
+  onSelectMedia,
+  initialGenre,
+  externalFilter,
+  hideHeaderTitle = false
+}) {
   const [items, setItems] = useState([]);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [hasMore, setHasMore] = useState(true);
 
-  // Filter States
   const [sortBy, setSortBy] = useState('popularity.desc');
+  const [selectedFilterLabel, setSelectedFilterLabel] = useState('Todos os Gêneros');
   const [genre, setGenre] = useState(initialGenre || '');
   const [provider, setProvider] = useState('');
   const [company, setCompany] = useState('');
@@ -20,35 +41,88 @@ export default function Browse({ type, title, onSelectMedia, initialGenre }) {
   const [era, setEra] = useState('');
   const [eraType, setEraType] = useState('');
 
-  const scrollRef = useRef(null);
+  const resetAllFilters = () => {
+    setGenre('');
+    setProvider('');
+    setCompany('');
+    setKeyword('');
+    setCountry('');
+    setEra('');
+    setEraType('');
+    setSelectedFilterLabel('Todos os Gêneros');
+  };
 
-  // Reset page and list on filter changes
+  // Sync externalFilter from CategoryPage dropdown or initialGenre from DetailsModal
   useEffect(() => {
-    setItems([]);
-    setPage(1);
-    setHasMore(true);
-    setGenre(initialGenre || '');
-  }, [type, sortBy, initialGenre, provider, company, keyword, country, era, eraType]);
+    resetAllFilters();
+    if (initialGenre) {
+      setGenre(initialGenre);
+    } else if (externalFilter) {
+      applyFilterSpec(externalFilter.type, externalFilter.value, externalFilter.name);
+    }
+  }, [type, initialGenre, externalFilter]);
 
-  // Load items on page or filter changes
+  const applyFilterSpec = (filterType, filterValue, label) => {
+    setGenre('');
+    setProvider('');
+    setCompany('');
+    setKeyword('');
+    setCountry('');
+    setEra('');
+    setEraType('');
+    setSelectedFilterLabel(label || 'Todos os Gêneros');
+
+    if (filterType === 'genre') setGenre(filterValue);
+    else if (filterType === 'provider') setProvider(filterValue);
+    else if (filterType === 'company') setCompany(filterValue);
+    else if (filterType === 'keyword') setKeyword(filterValue);
+    else if (filterType === 'country') setCountry(filterValue);
+    else if (filterType === 'era_movie') {
+      setEra(filterValue);
+      setEraType('movie');
+    } else if (filterType === 'era_tv') {
+      setEra(filterValue);
+      setEraType('tv');
+    }
+  };
+
+  const filterKey = [type, sortBy, genre, provider, company, keyword, country, era, eraType].join(
+    '|'
+  );
+  const lastFilterKeyRef = useRef(filterKey);
+
+  // Fetch data on page or filter change (safely resetting stale page > 1 first)
   useEffect(() => {
+    const filterChanged = lastFilterKeyRef.current !== filterKey;
+    if (filterChanged) {
+      lastFilterKeyRef.current = filterKey;
+      setItems([]);
+      setHasMore(true);
+      if (page !== 1) {
+        setPage(1);
+        return;
+      }
+    }
+
+    let cancelled = false;
+
     const fetchGridData = async () => {
-      if (loading || !hasMore) return;
+      if (!filterChanged && !hasMore && page > 1) return;
       setLoading(true);
 
       const typeForEndpoint = type === 'anime' ? 'tv' : type;
       let actualGenre = genre;
+      let extraKeyword = keyword;
       if (type === 'anime') {
-        actualGenre = '16&with_keywords=210024'; // Animation + Anime keyword
+        actualGenre = '16';
+        extraKeyword = keyword ? `${keyword},210024` : '210024';
       }
 
-      let endpoint = `/discover/${typeForEndpoint}?`;
-      endpoint += `&sort_by=${sortBy}`;
-      endpoint += `&page=${page}`;
+      let endpoint = `/discover/${typeForEndpoint}?sort_by=${sortBy}&page=${page}`;
       if (actualGenre) endpoint += `&with_genres=${actualGenre}`;
       if (provider) endpoint += `&with_watch_providers=${provider}&watch_region=BR`;
       if (company) endpoint += `&with_companies=${company}`;
-      if (keyword) endpoint += `&with_keywords=${keyword}`;
+      if (extraKeyword) endpoint += `&with_keywords=${extraKeyword}`;
       if (country) endpoint += `&with_origin_country=${country}`;
       if (era) {
         const eraFilter = eraType === 'movie' ? 'primary_release_date.lte' : 'first_air_date.lte';
@@ -58,15 +132,18 @@ export default function Browse({ type, title, onSelectMedia, initialGenre }) {
 
       try {
         const data = await fetchTMDB(endpoint);
-        if (data && data.results) {
-          const validResults = data.results.filter(item => item.poster_path);
+        if (cancelled) return;
+
+        if (data?.results) {
+          const validResults = data.results.filter((item) => item.poster_path);
           if (validResults.length === 0) {
             setHasMore(false);
           } else {
-            setItems(prev => {
-              // De-duplicate items by id
+            setItems((prev) => {
               const map = new Map();
-              [...prev, ...validResults].forEach(item => map.set(item.id, item));
+              [...(page === 1 ? [] : prev), ...validResults].forEach((item) =>
+                map.set(item.id, item)
+              );
               return Array.from(map.values());
             });
             if (data.page >= data.total_pages) {
@@ -77,22 +154,26 @@ export default function Browse({ type, title, onSelectMedia, initialGenre }) {
           setHasMore(false);
         }
       } catch (error) {
-        console.error("Erro ao buscar itens do grid:", error);
+        console.error('Erro ao buscar itens do grid:', error);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     fetchGridData();
-  }, [type, page, sortBy, genre, provider, company, keyword, country, era, eraType]);
+    return () => {
+      cancelled = true;
+    };
+  }, [filterKey, page]);
 
-  // Infinite Scroll event handler
+  // Infinite Scroll
   useEffect(() => {
     const handleScroll = () => {
       if (loading || !hasMore) return;
-      const isNearBottom = window.innerHeight + window.scrollY >= document.documentElement.offsetHeight - 500;
+      const isNearBottom =
+        window.innerHeight + window.scrollY >= document.documentElement.offsetHeight - 500;
       if (isNearBottom) {
-        setPage(prev => prev + 1);
+        setPage((prev) => prev + 1);
       }
     };
 
@@ -100,101 +181,157 @@ export default function Browse({ type, title, onSelectMedia, initialGenre }) {
     return () => window.removeEventListener('scroll', handleScroll);
   }, [loading, hasMore]);
 
-  // Handle filter selector changes
-  const handleFilterChange = (e) => {
-    const option = e.target.options[e.target.selectedIndex];
-    const filterType = option.dataset.type;
-    const filterValue = option.dataset.value;
+  const rawFilters = type === 'movie' ? movieFilters : tvFilters;
+  const filterOptions = rawFilters.map((f) =>
+    f.type === 'divider'
+      ? { divider: true }
+      : {
+          value: f.name,
+          label: f.name,
+          filterType: f.type,
+          filterValue: f.value,
+          highlight: f.style === 'award'
+        }
+  );
 
-    // Reset filters
-    setGenre('');
-    setProvider('');
-    setCompany('');
-    setKeyword('');
-    setCountry('');
-    setEra('');
-    setEraType('');
+  const sortOptions = (type === 'movie' ? sortByOptions.movie : sortByOptions.tv).map((opt) => ({
+    value: opt.value,
+    label: opt.name
+  }));
 
-    if (filterType === 'genre') setGenre(filterValue);
-    else if (filterType === 'provider') setProvider(filterValue);
-    else if (filterType === 'company') setCompany(filterValue);
-    else if (filterType === 'keyword') setKeyword(filterValue);
-    else if (filterType === 'country') setCountry(filterValue);
-    else if (filterType === 'era_movie') { setEra(filterValue); setEraType('movie'); }
-    else if (filterType === 'era_tv') { setEra(filterValue); setEraType('tv'); }
+  const hasActiveFilter = Boolean(genre || provider || company || keyword || country || era);
+
+  const handleChipClick = (chip) => {
+    if (chip.filterType === 'reset') {
+      resetAllFilters();
+      return;
+    }
+    const chipLabel = type === 'tv' && chip.tvLabel ? chip.tvLabel : chip.label;
+    const val =
+      chip.filterType === 'genre'
+        ? type === 'movie'
+          ? chip.movieVal
+          : chip.tvVal
+        : chip.value;
+    applyFilterSpec(chip.filterType, val, chipLabel);
   };
 
-  const filters = type === 'movie' ? movieFilters : tvFilters;
-  const sortOptions = type === 'movie' ? sortByOptions.movie : sortByOptions.tv;
-
   return (
-    <div className="pt-18 px-4 md:px-16 pb-20 route-transition">
-      {/* Header and Filter Bars */}
-      <div className="flex flex-col md:flex-row justify-between items-center mb-8 gap-4 select-none">
-        <h2 className="text-3xl font-black tracking-tight text-white">{title}</h2>
+    <div
+      className={`${
+        hideHeaderTitle ? 'pt-4' : 'pt-20 md:pt-24'
+      } px-4 md:px-14 pb-20 route-transition bg-[#141414]`}
+    >
+      {/* Controls & Title Bar */}
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-5 gap-4 select-none">
+        {!hideHeaderTitle ? (
+          <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">{title}</h2>
+        ) : (
+          <div className="text-sm text-zinc-400 font-medium">
+            {hasActiveFilter ? (
+              <span>
+                Filtro ativo: <strong className="text-white">{selectedFilterLabel}</strong>
+              </span>
+            ) : (
+              <span>Explorando todo o catálogo em grade</span>
+            )}
+          </div>
+        )}
 
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           {type !== 'anime' && (
-            <select
-              onChange={handleFilterChange}
-              className="bg-zinc-900 text-white text-sm font-bold py-2.5 px-4 rounded-xl border border-zinc-800 hover:bg-zinc-800/80 focus:outline-none focus:ring-1 focus:ring-[#E50914] cursor-pointer shadow-md"
-            >
-              {filters.map((filter, index) => {
-                if (filter.type === 'divider') {
-                  return <option key={`div-${index}`} disabled>──────────</option>;
-                }
-                return (
-                  <option
-                    key={filter.name}
-                    value={filter.name}
-                    data-type={filter.type}
-                    data-value={filter.value}
-                    className={filter.style === 'award' ? 'text-amber-500 font-bold' : ''}
-                  >
-                    {filter.name}
-                  </option>
-                );
-              })}
-            </select>
+            <NetflixDropdown
+              value={selectedFilterLabel}
+              options={filterOptions}
+              onChange={(val, opt) => applyFilterSpec(opt.filterType, opt.filterValue, opt.label)}
+              placeholder="Filtrar gênero"
+              columns={2}
+            />
           )}
 
-          <select
+          <NetflixDropdown
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            className="bg-zinc-900 text-white text-sm font-bold py-2.5 px-4 rounded-xl border border-zinc-800 hover:bg-zinc-800/80 focus:outline-none focus:ring-1 focus:ring-[#E50914] cursor-pointer shadow-md"
-          >
-            {sortOptions.map(opt => (
-              <option key={opt.value} value={opt.value}>
-                {opt.name}
-              </option>
-            ))}
-          </select>
+            options={sortOptions}
+            onChange={(val) => setSortBy(val)}
+            align="right"
+          />
+
+          {hasActiveFilter && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="flex items-center gap-1.5 text-xs font-semibold text-zinc-300 hover:text-white bg-white/10 hover:bg-white/15 px-3 py-2 rounded-[4px] border border-white/15 transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Limpar</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Grid items */}
+      {/* Horizontal Quick Chips */}
+      {type !== 'anime' && (
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-5 mb-2 select-none">
+          {QUICK_CHIPS.map((chip) => {
+            const chipLabel = type === 'tv' && chip.tvLabel ? chip.tvLabel : chip.label;
+            const chipVal =
+              chip.filterType === 'genre'
+                ? type === 'movie'
+                  ? chip.movieVal
+                  : chip.tvVal
+                : chip.value;
+            const isChipActive =
+              (chip.filterType === 'reset' && !hasActiveFilter) ||
+              (chip.filterType === 'provider' && provider === chipVal) ||
+              (chip.filterType === 'genre' && genre === chipVal) ||
+              (chip.filterType === 'country' && country === chipVal);
+
+            return (
+              <button
+                key={chipLabel}
+                type="button"
+                onClick={() => handleChipClick(chip)}
+                className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer border ${
+                  isChipActive
+                    ? 'bg-white text-black border-white font-bold'
+                    : 'bg-[#202024] hover:bg-[#2c2c32] text-zinc-300 hover:text-white border-white/10'
+                }`}
+              >
+                {chipLabel}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Grid Results (Official 2:3 Vertical Poster Cards) */}
       {items.length === 0 && !loading ? (
-        <div className="text-center py-20 text-zinc-500 font-medium">
+        <div className="text-center py-24 text-zinc-400 font-medium">
           Nenhum resultado encontrado para estes filtros.
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-          {items.map(item => (
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
+          {items.map((item) => (
             <MediaCard
               key={`${item.id}-${type}`}
               item={item}
               type={type}
+              variant="portrait"
               onClick={onSelectMedia}
             />
           ))}
         </div>
       )}
 
-      {/* Loading state indicator */}
+      {/* Shimmer Loading Skeletons (2:3) */}
       {loading && (
-        <div className="flex items-center justify-center py-8">
-          <Loader2 className="w-8 h-8 text-[#E50914] animate-spin mr-2" />
-          <span className="text-zinc-500 text-sm font-semibold">Carregando mais capas...</span>
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4 mt-4">
+          {Array.from({ length: 12 }).map((_, idx) => (
+            <div
+              key={idx}
+              className="w-full aspect-[2/3] rounded-[4px] bg-zinc-900 skeleton-shimmer border border-white/5"
+            />
+          ))}
         </div>
       )}
     </div>

@@ -1,142 +1,274 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, ListVideo, SkipForward, Loader2, Eye } from 'lucide-react';
+import { ArrowLeft, X, ListVideo, SkipForward, Loader2, Eye, Server } from 'lucide-react';
 import { fetchTMDB, IMG_POSTER_URL } from '../services/api';
 import * as Storage from '../services/storageService';
+import NetflixDropdown from './NetflixDropdown';
+import { showToast } from './ToastContainer';
 
 function getSeriesSlug(itemData) {
   if (!itemData) return '';
-  const name = itemData.original_name || itemData.original_title || itemData.name || itemData.title || '';
-  return name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+  const name =
+    itemData.original_name || itemData.original_title || itemData.name || itemData.title || '';
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]/g, '');
 }
 
 const PLAYER_APIS = {
-  superflix: {
-    movie: (id, imdbId) => `https://superflixapi.fun/filme/${imdbId || id}`,
-    tv: (id, s, e) => `https://superflixapi.fun/serie/${id}/${s}/${e}`
-  },
-  streambetter: {
-    movie: (id, imdbId) => `https://streambetter.lat/filme/${imdbId || id}`,
-    tv: (id, s, e) => `https://streambetter.lat/serie/${id}/${s}/${e}`
-  },
-  vidsrc: {
-    movie: (id, imdbId) => `https://vidsrc.sh/embed/movie/${imdbId || id}`,
-    tv: (id, s, e) => `https://vidsrc.sh/embed/tv/${id}/${s}/${e}`
-  },
-  autoembed: {
-    movie: (id) => `https://autoembed.co/movie/tmdb/${id}`,
-    tv: (id, s, e) => `https://autoembed.co/tv/tmdb/${id}-${s}-${e}`
-  },
   viewplayer: {
+    needsImdbForMovie: true,
     movie: (id, imdbId) => `https://viewplayer.online/filme/${imdbId || id}`,
     tv: (id, s, e, imdbId, itemData) => {
       const slug = getSeriesSlug(itemData);
-      return slug ? `https://viewplayer.online/embed/${slug}/` : `https://autoembed.co/tv/tmdb/${id}-${s}-${e}`;
+      return slug
+        ? `https://viewplayer.online/embed/${slug}/`
+        : `https://autoembed.co/tv/tmdb/${id}-${s}-${e}`;
     }
+  },
+  autoembed: {
+    needsImdbForMovie: false,
+    movie: (id) => `https://autoembed.co/movie/tmdb/${id}`,
+    tv: (id, s, e) => `https://autoembed.co/tv/tmdb/${id}-${s}-${e}`
+  },
+  vidlink: {
+    needsImdbForMovie: false,
+    movie: (id) => `https://vidlink.pro/movie/${id}`,
+    tv: (id, s, e) => `https://vidlink.pro/tv/${id}/${s}/${e}`
+  },
+  vidsrc: {
+    needsImdbForMovie: true,
+    movie: (id, imdbId) => `https://vidsrc.sh/embed/movie/${imdbId || id}`,
+    tv: (id, s, e) => `https://vidsrc.sh/embed/tv/${id}/${s}/${e}`
+  },
+  multiembed: {
+    needsImdbForMovie: true,
+    movie: (id, imdbId) => `https://multiembed.mov/?video_id=${imdbId || id}`,
+    tv: (id, s, e) => `https://multiembed.mov/?video_id=${id}&tmdb=1&s=${s}&e=${e}`
+  },
+  twoembed: {
+    needsImdbForMovie: true,
+    movie: (id, imdbId) => `https://www.2embed.cc/embed/${imdbId || id}`,
+    tv: (id, s, e) => `https://www.2embed.cc/embedtv/${id}&s=${s}&e=${e}`
   }
 };
 
-export default function PlayerModal({ id, type: rawType, initialSeason, initialEpisode, itemData, resolvedStreamUrl, isTrailer, trailerKey, onClose, onPlayerClose }) {
+export default function PlayerModal({
+  id,
+  type: rawType,
+  initialSeason,
+  initialEpisode,
+  itemData,
+  resolvedStreamUrl,
+  isTrailer,
+  trailerKey,
+  onClose,
+  onPlayerClose
+}) {
   const type = rawType === 'anime' ? 'tv' : rawType;
-  // Default server: SuperFlix HD (Dublado) for both Movies and Series
-  const [server, setServer] = useState('superflix');
-  const [imdbId, setImdbId] = useState(itemData?.imdb_id || (typeof id === 'string' && id.startsWith('tt') ? id : ''));
-  const [currentSeason, setCurrentSeason] = useState(initialSeason || 1);
-  const [currentEpisode, setCurrentEpisode] = useState(initialEpisode || 1);
+  const normalizedInitialSeason = Number(initialSeason) || 1;
+  const normalizedInitialEpisode = Number(initialEpisode) || 1;
+  const [server, setServer] = useState(type === 'movie' ? 'viewplayer' : 'autoembed');
+  const [fetchedItemData, setFetchedItemData] = useState(null);
+
+  const initialImdb =
+    itemData?.imdb_id || (typeof id === 'string' && id.startsWith('tt') ? id : '');
+  const [imdbId, setImdbId] = useState(initialImdb);
+  const [imdbLoading, setImdbLoading] = useState(
+    Boolean(!initialImdb && id && type !== 'channel' && !isTrailer)
+  );
+
+  const [currentSeason, setCurrentSeason] = useState(normalizedInitialSeason);
+  const [currentEpisode, setCurrentEpisode] = useState(normalizedInitialEpisode);
   const [epListOpen, setEpListOpen] = useState(false);
   const [seasons, setSeasons] = useState([]);
-  const [selectedEpListSeason, setSelectedEpListSeason] = useState(initialSeason || 1);
+  const [selectedEpListSeason, setSelectedEpListSeason] = useState(normalizedInitialSeason);
   const [epListEpisodes, setEpListEpisodes] = useState([]);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
   const [playerUrl, setPlayerUrl] = useState('');
 
+  const effectiveItemData = itemData || fetchedItemData;
+
+  // Auto-hiding Netflix Top HUD
+  const [hudVisible, setHudVisible] = useState(true);
+  const [serverMenuOpen, setServerMenuOpen] = useState(false);
+  const hudTimerRef = useRef(null);
   const videoRef = useRef(null);
 
-  // Fetch IMDb ID if missing (needed for ViewPlayer)
+  const revealHud = () => {
+    setHudVisible(true);
+    if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+    if (!serverMenuOpen && !epListOpen) {
+      hudTimerRef.current = setTimeout(() => {
+        setHudVisible(false);
+      }, 3600);
+    }
+  };
+
   useEffect(() => {
-    if (!imdbId && id && type !== 'channel') {
-      const endpoint = type === 'movie' ? `/movie/${id}/external_ids` : `/tv/${id}/external_ids`;
-      fetchTMDB(endpoint)
-        .then(data => {
-          if (data && data.imdb_id) {
-            setImdbId(data.imdb_id);
+    revealHud();
+    return () => {
+      if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+    };
+  }, [serverMenuOpen, epListOpen, playerUrl]);
+
+  // Resolve IMDb ID if missing (prevents iframe double-reload flicker on ViewPlayer/VidSrc/MultiEmbed/2Embed)
+  useEffect(() => {
+    if (imdbId || !id || type === 'channel' || isTrailer) {
+      setImdbLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setImdbLoading(true);
+    const endpoint = type === 'movie' ? `/movie/${id}/external_ids` : `/tv/${id}/external_ids`;
+
+    fetchTMDB(endpoint)
+      .then((data) => {
+        if (cancelled) return;
+        if (data?.imdb_id) {
+          setImdbId(data.imdb_id);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setImdbLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, type, imdbId, isTrailer]);
+
+  // 1. Save watched history ONCE per title open (fetching TMDB metadata if opened without itemData)
+  useEffect(() => {
+    if (isTrailer || !id) return;
+    let cancelled = false;
+    setFetchedItemData(null);
+
+    const persistHistory = (data) => {
+      if (!data || !data.poster_path || !(data.title || data.name)) return;
+      Storage.saveToWatchedHistory({
+        id,
+        type,
+        title: data.title || data.name,
+        poster_path: data.poster_path,
+        backdrop_path: data.backdrop_path || '',
+        vote_average: data.vote_average ?? null,
+        release_date: data.release_date || data.first_air_date || ''
+      });
+    };
+
+    if (itemData && itemData.poster_path && (itemData.title || itemData.name)) {
+      persistHistory(itemData);
+    } else {
+      fetchTMDB(`/${type === 'tv' ? 'tv' : 'movie'}/${id}`)
+        .then((fetched) => {
+          if (!cancelled && fetched) {
+            setFetchedItemData(fetched);
+            persistHistory(fetched);
           }
         })
         .catch(() => {});
     }
-  }, [id, type, imdbId]);
 
-  // Initialize playback URL and history tracking
+    return () => {
+      cancelled = true;
+    };
+  }, [id, type, isTrailer]);
+
+  // 2. Save watched TV episode ONLY for series
   useEffect(() => {
-    if (isTrailer) {
-      setPlayerUrl(trailerKey ? `https://www.youtube-nocookie.com/embed/${trailerKey}?autoplay=1&controls=1&rel=0` : '');
-      return;
-    }
-
-
-    // Save to history
-    if (itemData) {
-      Storage.saveToWatchedHistory({
-        id: id,
-        type: type,
-        title: itemData.title || itemData.name,
-        poster_path: itemData.poster_path
-      });
-      
-      if (Storage.isItemInMyList(id, type)) {
-        Storage.removeFromMyList(id, type);
-      }
-    }
-
+    if (isTrailer || type !== 'tv' || !id) return;
     Storage.saveWatchedEpisode({
-      id: id,
-      type: type,
+      id,
+      type: 'tv',
       season: currentSeason,
       episode: currentEpisode
     });
+  }, [id, type, currentSeason, currentEpisode, isTrailer]);
 
-    // Set playback source URL with IMDb ID resolution
-    if (resolvedStreamUrl && currentSeason === (initialSeason || 1) && currentEpisode === (initialEpisode || 1)) {
-      setPlayerUrl(resolvedStreamUrl);
-    } else {
-      const serverConfig = PLAYER_APIS[server] || PLAYER_APIS.superflix || PLAYER_APIS.viewplayer;
-      const targetId = imdbId || id;
-
-      if (type === 'movie') {
-        setPlayerUrl(serverConfig.movie(id, targetId));
-      } else if (type === 'tv') {
-        setPlayerUrl(serverConfig.tv(id, currentSeason, currentEpisode, targetId, itemData));
-      }
+  // 3. Pure player URL resolution (never writes to Firestore on server switch or IMDb resolve)
+  useEffect(() => {
+    if (isTrailer) {
+      setPlayerUrl(
+        trailerKey
+          ? `https://www.youtube-nocookie.com/embed/${trailerKey}?autoplay=1&controls=1&rel=0`
+          : ''
+      );
+      return;
     }
-  }, [id, type, currentSeason, currentEpisode, server, isTrailer, trailerKey, itemData, resolvedStreamUrl, initialSeason, initialEpisode, imdbId]);
 
-  // Load Seasons and Episodes guide for TV Shows in player
+    if (
+      resolvedStreamUrl &&
+      currentSeason === normalizedInitialSeason &&
+      currentEpisode === normalizedInitialEpisode
+    ) {
+      setPlayerUrl(resolvedStreamUrl);
+      return;
+    }
+
+    const serverConfig = PLAYER_APIS[server] || PLAYER_APIS.autoembed;
+
+    // Wait briefly until IMDb ID finishes resolving for movie servers that require ttXXXX
+    if (type === 'movie' && serverConfig.needsImdbForMovie && imdbLoading) {
+      setPlayerUrl('');
+      return;
+    }
+
+    const targetId = imdbId || id;
+    if (type === 'movie') {
+      setPlayerUrl(serverConfig.movie(id, targetId));
+    } else if (type === 'tv') {
+      setPlayerUrl(serverConfig.tv(id, currentSeason, currentEpisode, targetId, effectiveItemData));
+    }
+  }, [
+    id,
+    type,
+    currentSeason,
+    currentEpisode,
+    server,
+    isTrailer,
+    trailerKey,
+    effectiveItemData,
+    resolvedStreamUrl,
+    normalizedInitialSeason,
+    normalizedInitialEpisode,
+    imdbId,
+    imdbLoading
+  ]);
+
+  // Load Seasons for TV Shows
   useEffect(() => {
     if (type !== 'tv' || isTrailer) return;
 
     const loadSeasons = async () => {
-      let fullSeasons = itemData?.fullSeasonsData;
-      
+      let fullSeasons = effectiveItemData?.fullSeasonsData || effectiveItemData?.seasons;
+
       if (!fullSeasons) {
         try {
           const details = await fetchTMDB(`/tv/${id}`);
-          if (details && details.seasons) {
+          if (details?.seasons) {
             fullSeasons = details.seasons;
           }
         } catch (e) {
-          console.error("Erro ao carregar temporadas para o player:", e);
+          console.error('Erro ao carregar temporadas para o player:', e);
         }
       }
 
       if (fullSeasons) {
-        const validSeasons = fullSeasons.filter(s => s.season_number > 0 && s.episode_count > 0);
+        const validSeasons = fullSeasons.filter(
+          (s) => s.season_number > 0 && s.episode_count > 0
+        );
         setSeasons(validSeasons);
       }
     };
 
     loadSeasons();
-  }, [id, type, isTrailer, itemData]);
+  }, [id, type, isTrailer, effectiveItemData]);
 
-  // Load episodes of currently selected season in the slide guide
+  // Load episodes of selected season in side drawer
   useEffect(() => {
     if (type !== 'tv' || !epListOpen) return;
 
@@ -144,11 +276,11 @@ export default function PlayerModal({ id, type: rawType, initialSeason, initialE
       setLoadingEpisodes(true);
       try {
         const data = await fetchTMDB(`/tv/${id}/season/${selectedEpListSeason}`);
-        if (data && data.episodes) {
+        if (data?.episodes) {
           setEpListEpisodes(data.episodes);
         }
       } catch (e) {
-        console.error("Erro ao carregar episódios da temporada:", e);
+        console.error('Erro ao carregar episódios da temporada:', e);
       } finally {
         setLoadingEpisodes(false);
       }
@@ -158,30 +290,34 @@ export default function PlayerModal({ id, type: rawType, initialSeason, initialE
   }, [id, type, selectedEpListSeason, epListOpen]);
 
   useEffect(() => {
-    const isCustomVideo = Boolean(resolvedStreamUrl && currentSeason === (initialSeason || 1) && currentEpisode === (initialEpisode || 1));
+    const isCustomVideo = Boolean(
+      resolvedStreamUrl &&
+        currentSeason === (initialSeason || 1) &&
+        currentEpisode === (initialEpisode || 1)
+    );
     if (!isCustomVideo || !videoRef.current || !playerUrl) return;
 
     const video = videoRef.current;
     video.src = playerUrl;
     video.load();
-    video.play().catch(err => console.log("Direct video autoplay blocked:", err));
+    video.play().catch((err) => console.log('Direct video autoplay blocked:', err));
   }, [playerUrl, currentSeason, currentEpisode, resolvedStreamUrl, initialSeason, initialEpisode]);
 
   const handleNextEpisode = () => {
-    const currentSeasonData = seasons.find(s => s.season_number === currentSeason);
+    const currentSeasonData = seasons.find((s) => s.season_number === currentSeason);
     const maxEpisodes = currentSeasonData ? currentSeasonData.episode_count : 99;
 
     if (currentEpisode < maxEpisodes) {
       setCurrentEpisode(currentEpisode + 1);
     } else {
-      const nextSeasonIdx = seasons.findIndex(s => s.season_number === currentSeason) + 1;
+      const nextSeasonIdx = seasons.findIndex((s) => s.season_number === currentSeason) + 1;
       if (nextSeasonIdx < seasons.length) {
         const nextSeason = seasons[nextSeasonIdx].season_number;
         setCurrentSeason(nextSeason);
         setSelectedEpListSeason(nextSeason);
         setCurrentEpisode(1);
       } else {
-        alert("Você chegou ao último episódio da série!");
+        showToast('Você chegou ao último episódio da série!', 'info');
       }
     }
   };
@@ -193,74 +329,147 @@ export default function PlayerModal({ id, type: rawType, initialSeason, initialE
     }
   };
 
+  const serverOptions = [
+    {
+      value: 'viewplayer',
+      label: 'ViewPlayer (PT-BR)',
+      sublabel: 'Dublado / Legendado em Português',
+      icon: <Server className="w-3.5 h-3.5 text-[#E50914]" />
+    },
+    {
+      value: 'autoembed',
+      label: 'AutoEmbed HD',
+      sublabel: 'Multi-áudio / Estável para Séries',
+      icon: <Server className="w-3.5 h-3.5 text-sky-400" />
+    },
+    {
+      value: 'vidlink',
+      label: 'VidLink Pro',
+      sublabel: 'Player rápido / Legendas CC',
+      icon: <Server className="w-3.5 h-3.5 text-amber-400" />
+    },
+    {
+      value: 'vidsrc',
+      label: 'VidSrc HD',
+      sublabel: 'Áudio Original / Legendas (CC)',
+      icon: <Server className="w-3.5 h-3.5 text-emerald-400" />
+    },
+    {
+      value: 'multiembed',
+      label: 'MultiEmbed',
+      sublabel: 'Múltiplas fontes alternativas',
+      icon: <Server className="w-3.5 h-3.5 text-purple-400" />
+    },
+    {
+      value: 'twoembed',
+      label: '2Embed HD',
+      sublabel: 'Servidor reserva internacional',
+      icon: <Server className="w-3.5 h-3.5 text-zinc-400" />
+    }
+  ];
+
+  const seasonOptions = seasons.map((s) => ({
+    value: s.season_number,
+    label: `Temporada ${s.season_number} (${s.episode_count} ep.)`
+  }));
+
+  const mediaTitle =
+    effectiveItemData?.title || effectiveItemData?.name || (isTrailer ? 'Trailer' : 'Reproduzindo');
+
   return (
     <div className="fixed inset-0 z-[120] bg-black flex flex-col select-none overflow-hidden animate-fade-in">
-      {/* Controls Overlay Header */}
-      <div className="absolute top-4 left-4 z-40 flex items-center space-x-3 pointer-events-auto">
-        <button 
-          onClick={handleClose} 
-          className="text-white bg-zinc-950/80 hover:bg-zinc-800/80 rounded-full p-3 shadow-2xl border border-zinc-800/40 backdrop-blur-sm cursor-pointer"
-          aria-label="Fechar player"
-        >
-          <X className="w-6 h-6" />
-        </button>
+      {/* Top hover strip to wake up HUD when hidden */}
+      <div
+        onMouseEnter={revealHud}
+        onMouseMove={revealHud}
+        className="absolute top-0 left-0 right-0 h-14 z-30 pointer-events-auto"
+      />
 
-
-        {/* Server select dropdown */}
-        {!isTrailer && (
-          <select 
-            value={server} 
-            onChange={(e) => setServer(e.target.value)}
-            className="bg-zinc-950/80 text-white text-sm font-bold py-3 px-4 rounded-xl border border-zinc-800/40 hover:bg-zinc-900/80 focus:outline-none focus:ring-2 focus:ring-[#E50914] cursor-pointer shadow-2xl backdrop-blur-sm"
+      {/* Netflix Auto-Hiding Top HUD */}
+      <div
+        onMouseEnter={revealHud}
+        className={`absolute top-0 left-0 right-0 z-40 px-4 sm:px-8 pt-4 pb-10 bg-gradient-to-b from-black/90 via-black/45 to-transparent flex items-center justify-between gap-4 transition-all duration-300 ${
+          hudVisible || serverMenuOpen || epListOpen
+            ? 'opacity-100 translate-y-0 pointer-events-auto'
+            : 'opacity-0 -translate-y-2 pointer-events-none'
+        }`}
+      >
+        {/* Left: Back button + Title + Episode pill */}
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={handleClose}
+            className="w-10 h-10 rounded-full bg-black/75 hover:bg-white/20 text-white border border-white/15 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            aria-label="Voltar"
+            title="Voltar ao catálogo"
           >
-            {type === 'movie' ? (
-              <>
-                <option value="superflix">⚡ Servidor 1: SuperFlix HD (Dublado PT-BR)</option>
-                <option value="streambetter">🔥 Servidor 2: StreamBetter (Dublado PT-BR)</option>
-                <option value="autoembed">🌐 Servidor 3: AutoEmbed HD (Multi-áudio)</option>
-                <option value="vidsrc">🇺🇸 Servidor 4: VidSrc HD (Legendado / Original)</option>
-                <option value="viewplayer">🎬 Servidor 5: ViewPlayer</option>
-              </>
-            ) : (
-              <>
-                <option value="superflix">⚡ Servidor 1: SuperFlix HD (Dublado PT-BR)</option>
-                <option value="streambetter">🔥 Servidor 2: StreamBetter (Dublado PT-BR)</option>
-                <option value="autoembed">📺 Servidor 3: AutoEmbed HD (Padrão Séries)</option>
-                <option value="vidsrc">🇺🇸 Servidor 4: VidSrc HD (Legendado / Original)</option>
-                <option value="viewplayer">🎬 Servidor 5: ViewPlayer</option>
-              </>
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+
+          <div className="min-w-0 flex items-center gap-2.5">
+            <h3 className="text-sm sm:text-base font-bold text-white truncate drop-shadow">
+              {mediaTitle}
+            </h3>
+            {type === 'tv' && !isTrailer && (
+              <span className="shrink-0 text-[11px] font-bold bg-white/15 border border-white/20 text-zinc-100 px-2 py-0.5 rounded-[3px]">
+                T{currentSeason} · E{String(currentEpisode).padStart(2, '0')}
+              </span>
             )}
-          </select>
-        )}
+          </div>
+        </div>
+
+        {/* Right: Server Selector Dropdown + TV Episode Controls */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {!isTrailer && (
+            <NetflixDropdown
+              value={server}
+              options={serverOptions}
+              onChange={(val) => setServer(val)}
+              onOpenChange={setServerMenuOpen}
+              align="right"
+              menuClassName="w-64"
+              footerHint="Dica: para alternar áudio dublado/original ou ativar legendas, use ⚙️ ou CC dentro do player."
+            />
+          )}
+
+          {type === 'tv' && !isTrailer && (
+            <>
+              <button
+                type="button"
+                onClick={() => setEpListOpen(!epListOpen)}
+                className={`h-9 sm:h-10 px-3 rounded-[4px] border flex items-center gap-2 text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                  epListOpen
+                    ? 'bg-white text-black border-white'
+                    : 'bg-black/80 hover:bg-black text-white border-white/25'
+                }`}
+                aria-label="Lista de episódios"
+              >
+                <ListVideo className="w-4 h-4" />
+                <span className="hidden md:inline">Episódios</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleNextEpisode}
+                className="h-9 sm:h-10 px-3 rounded-[4px] bg-black/80 hover:bg-black text-white border border-white/25 flex items-center gap-1.5 text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
+                aria-label="Próximo episódio"
+                title="Próximo episódio"
+              >
+                <SkipForward className="w-4 h-4" />
+                <span className="hidden lg:inline">Próximo</span>
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
-      {/* TV Playback Control Buttons */}
-      {type === 'tv' && !isTrailer && (
-        <div className="absolute top-4 right-4 z-40 flex space-x-3 pointer-events-auto">
-          <button 
-            onClick={() => setEpListOpen(!epListOpen)} 
-            className={`text-white rounded-full p-3 shadow-2xl border border-zinc-800/40 backdrop-blur-sm cursor-pointer transition-colors ${
-              epListOpen ? 'bg-[#E50914] border-red-500/30' : 'bg-zinc-950/80 hover:bg-zinc-800/80'
-            }`}
-            aria-label="Lista de episódios"
-          >
-            <ListVideo className="w-6 h-6" />
-          </button>
-          
-          <button 
-            onClick={handleNextEpisode} 
-            className="text-white bg-zinc-950/80 hover:bg-zinc-800/80 rounded-full p-3 shadow-2xl border border-zinc-800/40 backdrop-blur-sm cursor-pointer"
-            aria-label="Próximo episódio"
-          >
-            <SkipForward className="w-6 h-6" />
-          </button>
-        </div>
-      )}
-
-      {/* Main Player Screen */}
+      {/* Main Player Screen (NO restrictive sandbox on iframe!) */}
       <div className="w-full h-full flex-grow relative bg-black flex items-center justify-center">
-        {(type === 'channel' || (resolvedStreamUrl && currentSeason === (initialSeason || 1) && currentEpisode === (initialEpisode || 1))) ? (
-          <video 
+        {type === 'channel' ||
+        (resolvedStreamUrl &&
+          currentSeason === (initialSeason || 1) &&
+          currentEpisode === (initialEpisode || 1)) ? (
+          <video
             ref={videoRef}
             className="w-full h-full object-contain"
             controls
@@ -268,90 +477,114 @@ export default function PlayerModal({ id, type: rawType, initialSeason, initialE
             muted={type === 'channel'}
             playsInline
           />
+        ) : playerUrl ? (
+          <iframe
+            key={playerUrl}
+            src={playerUrl}
+            title="Player de Vídeo"
+            width="100%"
+            height="100%"
+            frameBorder="0"
+            scrolling="no"
+            allow="autoplay *; encrypted-media *; fullscreen *; picture-in-picture *;"
+            className="w-full h-full"
+          />
         ) : (
-          playerUrl && (
-            <iframe
-              src={playerUrl}
-              title="Player de Vídeo"
-              width="100%"
-              height="100%"
-              frameBorder="0"
-              scrolling="no"
-              allow="autoplay *; encrypted-media *; fullscreen *; picture-in-picture *;"
-              className="w-full h-full"
-            />
-          )
+          <div className="flex flex-col items-center justify-center gap-3 text-zinc-400">
+            <Loader2 className="w-9 h-9 text-[#E50914] animate-spin" />
+            <span className="text-xs font-medium tracking-wider uppercase">
+              Conectando ao servidor...
+            </span>
+          </div>
         )}
       </div>
 
-      {/* Dynamic Slide-out TV Episodes List Guide (Netflix Style) */}
+      {/* Slide-out TV Episodes Guide Drawer */}
       {type === 'tv' && !isTrailer && (
-        <div className={`player-episode-panel shadow-2xl transition-transform duration-300 ${epListOpen ? 'visible' : ''}`}>
-          <div className="flex justify-between items-center p-4 border-b border-zinc-800">
-            <h4 className="text-xl font-black text-white">Guia de Episódios</h4>
-            <button 
+        <div className={`player-episode-panel shadow-2xl ${epListOpen ? 'visible' : ''}`}>
+          <div className="flex justify-between items-center px-5 py-4 border-b border-white/10">
+            <h4 className="text-lg font-bold text-white">Episódios</h4>
+            <button
+              type="button"
               onClick={() => setEpListOpen(false)}
-              className="text-zinc-400 hover:text-white transition-colors focus:outline-none"
+              className="p-1.5 text-zinc-400 hover:text-white rounded-full hover:bg-white/10 transition-colors cursor-pointer"
+              aria-label="Fechar guia"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
-          
-          <div className="p-4 border-b border-zinc-900/60 bg-zinc-950/40">
-            <select 
+
+          <div className="p-4 border-b border-white/10 bg-black/30">
+            <NetflixDropdown
               value={selectedEpListSeason}
-              onChange={(e) => setSelectedEpListSeason(parseInt(e.target.value))}
-              className="w-full p-3 rounded-lg bg-zinc-950 text-white border border-zinc-800 text-sm font-bold cursor-pointer focus:outline-none"
-            >
-              {seasons.map(s => (
-                <option key={s.season_number} value={s.season_number}>
-                  Temporada {s.season_number} ({s.episode_count} ep.)
-                </option>
-              ))}
-            </select>
+              options={seasonOptions}
+              onChange={(val) => setSelectedEpListSeason(Number(val))}
+              className="w-full"
+              menuClassName="w-full"
+            />
           </div>
 
-          <ul className="flex-grow overflow-y-auto divide-y divide-zinc-900/40 scrollbar-none">
+          <ul className="flex-grow overflow-y-auto divide-y divide-white/10 scrollbar-none">
             {loadingEpisodes ? (
-              <li className="flex items-center justify-center p-12 text-zinc-500 font-medium text-sm">
+              <li className="flex items-center justify-center p-12 text-zinc-400 font-medium text-sm">
                 <Loader2 className="w-5 h-5 text-[#E50914] animate-spin mr-2" />
                 Buscando episódios...
               </li>
             ) : (
-              epListEpisodes.map(ep => {
-                const isActive = currentSeason === selectedEpListSeason && currentEpisode === ep.episode_number;
-                const isWatched = Storage.isEpisodeWatched(id, 'tv', selectedEpListSeason, ep.episode_number);
-                const fallbackImg = 'https://placehold.co/120x70/181818/333?text=EP';
+              epListEpisodes.map((ep) => {
+                const isActive =
+                  currentSeason === selectedEpListSeason && currentEpisode === ep.episode_number;
+                const isWatched = Storage.isEpisodeWatched(
+                  id,
+                  'tv',
+                  selectedEpListSeason,
+                  ep.episode_number
+                );
+                const fallbackImg = 'https://placehold.co/160x90/181818/555?text=EP';
                 const epImg = ep.still_path ? `${IMG_POSTER_URL}${ep.still_path}` : fallbackImg;
-                
+
                 return (
-                  <li 
+                  <li
                     key={ep.id}
                     onClick={() => {
                       setCurrentSeason(selectedEpListSeason);
                       setCurrentEpisode(ep.episode_number);
                     }}
-                    className={`episode-item p-4 flex gap-3 hover:bg-zinc-900/50 cursor-pointer transition-colors ${
-                      isActive ? 'bg-zinc-900/80 border-l-4 border-[#E50914] pl-3' : ''
+                    className={`p-4 flex gap-3 hover:bg-white/5 cursor-pointer transition-colors ${
+                      isActive ? 'bg-white/10 border-l-[3px] border-[#E50914] pl-3.5' : ''
                     }`}
                   >
-                    <span className="text-zinc-500 font-black text-sm w-5 text-center mt-1">{ep.episode_number}</span>
-                    <div className="relative flex-shrink-0">
-                      <img 
-                        src={epImg} 
+                    <span className="text-zinc-400 font-bold text-sm w-5 text-center mt-1 shrink-0">
+                      {ep.episode_number}
+                    </span>
+
+                    <div className="relative shrink-0 w-24 aspect-video rounded-[4px] overflow-hidden bg-zinc-900 border border-white/10">
+                      <img
+                        src={epImg}
                         alt={ep.name}
-                        className="w-24 h-16 object-cover rounded-lg border border-zinc-800/40"
-                        onError={(e) => { e.target.src = fallbackImg; }}
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          e.target.src = fallbackImg;
+                        }}
                       />
                       {isWatched && !isActive && (
-                        <div className="absolute bottom-1 right-1 bg-black/75 rounded-full p-0.5 border border-red-500/20">
-                          <Eye className="w-3 h-3 text-red-500" />
+                        <div className="absolute bottom-1 right-1 bg-black/80 rounded-full p-0.5 border border-white/15">
+                          <Eye className="w-3 h-3 text-[#E50914]" />
                         </div>
                       )}
                     </div>
-                    
+
                     <div className="flex-1 min-w-0">
-                      <h5 className="text-white text-sm font-bold truncate mb-0.5">{ep.name}</h5>
+                      <div className="flex items-center justify-between gap-1.5 mb-0.5">
+                        <h5 className="text-white text-xs sm:text-sm font-semibold truncate">
+                          {ep.name}
+                        </h5>
+                        {isActive && (
+                          <span className="shrink-0 text-[9px] font-bold uppercase bg-[#E50914] text-white px-1.5 py-0.5 rounded-[2px]">
+                            No ar
+                          </span>
+                        )}
+                      </div>
                       <p className="text-zinc-400 text-xs line-clamp-2 leading-relaxed">
                         {ep.overview || 'Sem descrição.'}
                       </p>

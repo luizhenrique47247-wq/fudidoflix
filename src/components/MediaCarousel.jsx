@@ -2,17 +2,33 @@ import React, { useRef, useState, useEffect } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import NetflixHoverCard from './NetflixHoverCard';
 
-export default function MediaCarousel({ title, items, onClickItem, isTop10 }) {
+export default function MediaCarousel({
+  title,
+  items,
+  onClickItem,
+  isTop10 = false,
+  variant,
+  showProgress = false,
+  type
+}) {
   const containerRef = useRef(null);
   const [showLeftArrow, setShowLeftArrow] = useState(false);
   const [showRightArrow, setShowRightArrow] = useState(false);
+  const [pageInfo, setPageInfo] = useState({ current: 0, total: 1 });
+
+  const resolvedVariant = variant || 'portrait';
 
   const checkScroll = () => {
-    if (containerRef.current) {
-      const { scrollLeft, scrollWidth, clientWidth } = containerRef.current;
-      setShowLeftArrow(scrollLeft > 10);
-      setShowRightArrow(scrollLeft < scrollWidth - clientWidth - 10);
-    }
+    const el = containerRef.current;
+    if (!el) return;
+    const { scrollLeft, scrollWidth, clientWidth } = el;
+    setShowLeftArrow(scrollLeft > 12);
+    setShowRightArrow(scrollLeft < scrollWidth - clientWidth - 12);
+
+    const totalPages = Math.max(1, Math.min(6, Math.ceil(scrollWidth / Math.max(1, clientWidth))));
+    const maxScroll = Math.max(1, scrollWidth - clientWidth);
+    const current = Math.min(totalPages - 1, Math.round((scrollLeft / maxScroll) * (totalPages - 1)));
+    setPageInfo({ current, total: totalPages });
   };
 
   useEffect(() => {
@@ -21,19 +37,15 @@ export default function MediaCarousel({ title, items, onClickItem, isTop10 }) {
     return () => window.removeEventListener('resize', checkScroll);
   }, [items]);
 
-  const handleScroll = () => {
-    checkScroll();
-  };
-
   const scroll = (direction) => {
-    if (containerRef.current) {
-      const firstItem = containerRef.current.querySelector('.carousel-card-item');
-      const cardWidth = firstItem ? firstItem.offsetWidth + 24 : 212; // 24px de gap
-      containerRef.current.scrollBy({ left: direction * cardWidth, behavior: 'smooth' });
-    }
+    const el = containerRef.current;
+    if (!el) return;
+    // Scroll ~80% of visible row width like official Netflix
+    const step = Math.max(240, el.clientWidth * 0.82);
+    el.scrollBy({ left: direction * step, behavior: 'smooth' });
   };
 
-  let validItems = items.filter(item => item.poster_path);
+  let validItems = (items || []).filter((item) => item.poster_path || item.backdrop_path);
   if (isTop10) {
     validItems = validItems.slice(0, 10);
   }
@@ -43,74 +55,95 @@ export default function MediaCarousel({ title, items, onClickItem, isTop10 }) {
   }
 
   return (
-    <div className="row-wrapper relative group/row select-none hover:z-40">
-      <h2 className="text-xl md:text-2xl font-black mb-1 text-zinc-100 pl-4 md:pl-16 tracking-wide flex items-center gap-2">
-        {title}
-      </h2>
+    <div className="row-wrapper relative group/row select-none">
+      {/* Row Title + Subtle Netflix Page Indicator Bars */}
+      <div className="flex items-center justify-between px-4 md:px-14 mb-2.5">
+        <h2 className="text-base sm:text-lg md:text-[21px] font-bold text-[#e5e5e5] group-hover/row:text-white transition-colors tracking-tight flex items-center gap-2">
+          {title}
+        </h2>
 
-      <div className="carousel-wrapper-relative">
+        {pageInfo.total > 1 && (
+          <div className="hidden sm:flex items-center gap-1 opacity-0 group-hover/row:opacity-100 transition-opacity duration-200">
+            {Array.from({ length: pageInfo.total }).map((_, idx) => (
+              <span
+                key={idx}
+                className={`h-[2px] w-3.5 transition-colors ${
+                  idx === pageInfo.current ? 'bg-zinc-200' : 'bg-zinc-700'
+                }`}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="relative">
         {/* Left Arrow Button */}
         {showLeftArrow && (
           <button
+            type="button"
             onClick={() => scroll(-1)}
-            className="carousel-arrow carousel-arrow-left absolute left-0 z-30 flex items-center justify-center bg-black/60 hover:bg-black/80 text-white border-0 cursor-pointer h-full transition-opacity duration-300 opacity-0 group-hover/row:opacity-100"
+            className="absolute left-0 top-0 bottom-0 w-10 md:w-14 z-30 flex items-center justify-center bg-black/55 hover:bg-black/75 text-white cursor-pointer transition-opacity duration-200 opacity-0 group-hover/row:opacity-100 rounded-r-[4px]"
             aria-label="Rolar para esquerda"
           >
-            <ChevronLeft className="w-8 h-8 md:w-10 md:h-10 text-white" />
+            <ChevronLeft className="w-7 h-7 md:w-9 md:h-9 transition-transform hover:scale-125" />
           </button>
         )}
 
-        {/* Scroll Container */}
+        {/* Horizontal Cards Container */}
         <div
           ref={containerRef}
-          onScroll={handleScroll}
-          className="carousel-container py-10 -my-7 px-4 md:px-16 flex gap-3 overflow-x-auto no-scrollbar scroll-smooth"
+          onScroll={checkScroll}
+          className={`carousel-container px-4 md:px-14 flex overflow-x-auto no-scrollbar scroll-smooth ${
+            isTop10 ? 'gap-3 sm:gap-4 items-end' : 'gap-2 sm:gap-2.5 items-stretch'
+          }`}
         >
           {validItems.map((item, index) => {
-            const itemType = item.media_type || (item.title ? 'movie' : 'tv');
-            
+            const itemType =
+              type && type !== 'anime' ? type : item.media_type || (item.title ? 'movie' : 'tv');
+
             if (isTop10) {
               const rank = index + 1;
               const isTen = rank === 10;
               const isOne = rank === 1;
-
-              const viewBox = isOne ? "0 0 110 160" : "0 0 125 160";
-              const svgWidthClass = isOne ? "w-24 sm:w-32 lg:w-38" : "w-28 sm:w-36 lg:w-44";
-              const posterOverlapClass = isOne ? "-ml-14 sm:-ml-18 lg:-ml-22" : "-ml-16 sm:-ml-22 lg:-ml-26";
+              const viewBox = isOne ? '0 0 110 160' : '0 0 135 160';
 
               return (
-                <div key={`${item.id}-${itemType}`} className="flex items-end flex-shrink-0">
-                  {/* Netflix 3D Number SVG */}
-                  <svg 
-                    className={`${svgWidthClass} h-[240px] sm:h-[270px] lg:h-[300px] flex-shrink-0 select-none drop-shadow-[0_12px_24px_rgba(0,0,0,0.98)] z-0`} 
+                <div
+                  key={`${item.id}-${itemType}`}
+                  className="flex items-end shrink-0 group/top10"
+                >
+                  {/* Official Netflix Top 10 Outlined SVG Rank */}
+                  <svg
+                    className={`${
+                      isOne ? 'w-20 sm:w-24 lg:w-28' : 'w-24 sm:w-28 lg:w-32'
+                    } h-[185px] sm:h-[215px] lg:h-[245px] shrink-0 select-none z-0`}
                     viewBox={viewBox}
                   >
                     <defs>
-                      <linearGradient id={`top10Grad-${rank}`} x1="0%" y1="0%" x2="0%" y2="100%">
-                        <stop offset="0%" stopColor="#a1a1aa" />
-                        <stop offset="60%" stopColor="#71717a" />
-                        <stop offset="100%" stopColor="#3f3f46" />
+                      <linearGradient id={`top10Stroke-${rank}`} x1="0%" y1="0%" x2="0%" y2="100%">
+                        <stop offset="0%" stopColor="#9ca3af" />
+                        <stop offset="55%" stopColor="#52525b" />
+                        <stop offset="100%" stopColor="#27272a" />
                       </linearGradient>
                     </defs>
-                    <g transform={isTen ? "translate(-32, 0)" : undefined}>
+                    <g transform={isTen ? 'translate(-24, 0)' : undefined}>
                       <text
-                        y="96%"
-                        fontSize="175"
+                        y="94%"
+                        fontSize="168"
                         fontWeight="900"
-                        fontFamily="'Arial Black', 'Impact', sans-serif"
-                        fill="#09090b"
-                        stroke={`url(#top10Grad-${rank})`}
-                        strokeWidth="4.5"
+                        fontFamily="'Bebas Neue', 'Impact', sans-serif"
+                        fill="#141414"
+                        stroke={`url(#top10Stroke-${rank})`}
+                        strokeWidth="4"
                         strokeLinejoin="round"
-                        transform="skewX(-6)"
                       >
                         {isTen ? (
                           <>
-                            <tspan x="0">1</tspan>
-                            <tspan x="64">0</tspan>
+                            <tspan x="8">1</tspan>
+                            <tspan x="66">0</tspan>
                           </>
                         ) : (
-                          <tspan x={isOne ? "32%" : "42%"} textAnchor="middle">
+                          <tspan x={isOne ? '36%' : '46%'} textAnchor="middle">
                             {rank}
                           </tspan>
                         )}
@@ -118,13 +151,16 @@ export default function MediaCarousel({ title, items, onClickItem, isTop10 }) {
                     </g>
                   </svg>
 
-                  <div className={`carousel-card-item flex-shrink-0 w-[160px] sm:w-[180px] lg:w-[200px] ${posterOverlapClass} z-10`}>
-                    <NetflixHoverCard 
+                  <div
+                    className={`shrink-0 w-[124px] sm:w-[144px] lg:w-[164px] ${
+                      isOne ? '-ml-9 sm:-ml-11 lg:-ml-12' : '-ml-11 sm:-ml-13 lg:-ml-14'
+                    } z-10`}
+                  >
+                    <NetflixHoverCard
                       item={item}
                       type={itemType}
+                      variant="portrait"
                       onClickItem={onClickItem}
-                      isFirst={index === 0}
-                      isLast={index === validItems.length - 1}
                     />
                   </div>
                 </div>
@@ -134,14 +170,18 @@ export default function MediaCarousel({ title, items, onClickItem, isTop10 }) {
             return (
               <div
                 key={`${item.id}-${itemType}`}
-                className="carousel-card-item flex-shrink-0 w-[160px] sm:w-[180px] lg:w-[200px]"
+                className={`shrink-0 ${
+                  resolvedVariant === 'landscape'
+                    ? 'w-[210px] sm:w-[240px] md:w-[260px] lg:w-[280px]'
+                    : 'w-[140px] sm:w-[162px] md:w-[175px] lg:w-[190px]'
+                }`}
               >
-                <NetflixHoverCard 
+                <NetflixHoverCard
                   item={item}
                   type={itemType}
+                  variant={resolvedVariant}
+                  showProgress={showProgress}
                   onClickItem={onClickItem}
-                  isFirst={index === 0}
-                  isLast={index === validItems.length - 1}
                 />
               </div>
             );
@@ -151,11 +191,12 @@ export default function MediaCarousel({ title, items, onClickItem, isTop10 }) {
         {/* Right Arrow Button */}
         {showRightArrow && (
           <button
+            type="button"
             onClick={() => scroll(1)}
-            className="carousel-arrow carousel-arrow-right absolute right-0 z-30 flex items-center justify-center bg-black/60 hover:bg-black/80 text-white border-0 cursor-pointer h-full transition-opacity duration-300 opacity-0 group-hover/row:opacity-100"
+            className="absolute right-0 top-0 bottom-0 w-10 md:w-14 z-30 flex items-center justify-center bg-black/55 hover:bg-black/75 text-white cursor-pointer transition-opacity duration-200 opacity-0 group-hover/row:opacity-100 rounded-l-[4px]"
             aria-label="Rolar para direita"
           >
-            <ChevronRight className="w-8 h-8 md:w-10 md:h-10 text-white" />
+            <ChevronRight className="w-7 h-7 md:w-9 md:h-9 transition-transform hover:scale-125" />
           </button>
         )}
       </div>

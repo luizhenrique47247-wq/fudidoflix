@@ -11,6 +11,8 @@ const WATCHED_EPISODES_KEY = 'fudidoFlixWatchedEpisodes';
 const CONTINUE_WATCHING_KEY = 'fudidoFlixContinueWatching'; 
 const INBOX_KEY = 'fudidoFlixInbox';
 const LAST_CHECK_KEY = 'fudidoFlixLastCheck';
+const LAST_DAILY_NOTIF_KEY = 'fudidoFlixLastNotifDate';
+const DISMISSED_NOTIFS_KEY = 'fudidoFlixDismissedNotifs';
 const PROFILES_KEY = 'fudidoFlixProfiles';
 const ACTIVE_PROFILE_KEY = 'fudidoFlixActiveProfileId';
 
@@ -18,40 +20,57 @@ const ACTIVE_PROFILE_KEY = 'fudidoFlixActiveProfileId';
 //  SINCRONIZAÇÃO EM TEMPO REAL COM O FIRESTORE
 // ========================================================================
 
+const syncedListeners = new Map();
+const normalizeMediaType = (type) => (type === 'anime' ? 'tv' : type);
+
+function notifyStorageUpdated(key) {
+  window.dispatchEvent(new CustomEvent('fudidoFlixStorageUpdated', { detail: { key } }));
+}
+
+export function unlistenKey(key) {
+  const unsub = syncedListeners.get(key);
+  if (typeof unsub === 'function') {
+    try {
+      unsub();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  syncedListeners.delete(key);
+}
+
 export async function syncToFirestore(key, items) {
+  // Atualiza a UI imediatamente (otimista), mesmo antes da resposta do Firestore
+  notifyStorageUpdated(key);
   try {
     await setDoc(doc(db, DATA_COLLECTION, key), {
       items: items,
       updatedAt: new Date().toISOString()
     }, { merge: true });
-    window.dispatchEvent(new CustomEvent('fudidoFlixStorageUpdated', { detail: { key } }));
   } catch (err) {
     console.warn(`[Firestore Sync] Não foi possível salvar em ${key}:`, err);
   }
 }
 
 export async function deleteFromFirestore(key) {
+  notifyStorageUpdated(key);
   try {
     await deleteDoc(doc(db, DATA_COLLECTION, key));
-    window.dispatchEvent(new CustomEvent('fudidoFlixStorageUpdated', { detail: { key } }));
   } catch (err) {
     console.warn(`[Firestore Delete] Não foi possível deletar ${key}:`, err);
   }
 }
 
-const syncedKeys = new Set();
-
 export function listenToKey(key) {
-  if (!key || syncedKeys.has(key)) return;
-  syncedKeys.add(key);
+  if (!key || syncedListeners.has(key)) return;
 
   try {
-    onSnapshot(doc(db, DATA_COLLECTION, key), (snapshot) => {
+    const unsub = onSnapshot(doc(db, DATA_COLLECTION, key), (snapshot) => {
       if (snapshot.exists()) {
         const data = snapshot.data();
-        if (data && data.items) {
+        if (data && data.items !== undefined) {
           localStorage.setItem(key, JSON.stringify(data.items));
-          window.dispatchEvent(new CustomEvent('fudidoFlixStorageUpdated', { detail: { key } }));
+          notifyStorageUpdated(key);
 
           if (key === PROFILES_KEY && Array.isArray(data.items)) {
             data.items.forEach(profile => {
@@ -65,10 +84,11 @@ export function listenToKey(key) {
       }
     }, (err) => {
       console.warn(`[Firestore Listener] ${key}:`, err);
-      syncedKeys.delete(key);
+      syncedListeners.delete(key);
     });
+    syncedListeners.set(key, unsub);
   } catch (err) {
-    syncedKeys.delete(key);
+    syncedListeners.delete(key);
     console.warn(`Erro ao iniciar listener Firestore para ${key}:`, err);
   }
 }
@@ -146,13 +166,22 @@ export function deleteProfile(id) {
         localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
         syncToFirestore(PROFILES_KEY, profiles);
         
-        // Limpeza dos dados do perfil local e no Firestore
+        // Limpeza dos dados do perfil local e listeners/docs no Firestore
+        unlistenKey(`${WATCHED_HISTORY_KEY}_${id}`);
+        unlistenKey(`${MY_LIST_KEY}_${id}`);
+        unlistenKey(`${WATCHED_EPISODES_KEY}_${id}`);
+        unlistenKey(`${CONTINUE_WATCHING_KEY}_${id}`);
+
         localStorage.removeItem(`${WATCHED_HISTORY_KEY}_${id}`);
         localStorage.removeItem(`${MY_LIST_KEY}_${id}`);
         localStorage.removeItem(`${WATCHED_EPISODES_KEY}_${id}`);
         localStorage.removeItem(`${CONTINUE_WATCHING_KEY}_${id}`);
         localStorage.removeItem(`${INBOX_KEY}_${id}`);
         localStorage.removeItem(`${LAST_CHECK_KEY}_${id}`);
+        localStorage.removeItem(`${LAST_DAILY_NOTIF_KEY}_${id}`);
+        localStorage.removeItem(`${DISMISSED_NOTIFS_KEY}_${id}`);
+        localStorage.removeItem(`fudidoFlixInstalledAddons_${id}`);
+        localStorage.removeItem(`fudidoFlixRealDebridToken_${id}`);
         deleteFromFirestore(`${WATCHED_HISTORY_KEY}_${id}`);
         deleteFromFirestore(`${MY_LIST_KEY}_${id}`);
         deleteFromFirestore(`${WATCHED_EPISODES_KEY}_${id}`);
@@ -224,25 +253,30 @@ export function saveToWatchedHistory(itemData) {
         return;
     }
 
+    const cleanType = normalizeMediaType(itemData.type);
     const itemPayload = {
-        id: itemData.id,
-        type: itemData.type,
+        id: Number(itemData.id),
+        type: cleanType,
         title: itemData.title || itemData.name,
         poster_path: itemData.poster_path,
-        media_type: itemData.type 
+        backdrop_path: itemData.backdrop_path || '',
+        vote_average: itemData.vote_average ?? null,
+        release_date: itemData.release_date || itemData.first_air_date || '',
+        media_type: cleanType
     };
 
     try {
         let history = getWatchedHistory(); 
-        history = history.filter(item => !(item.id === itemPayload.id && item.type === itemPayload.type));
+        history = history.filter(item => !(Number(item.id) === itemPayload.id && normalizeMediaType(item.type) === itemPayload.type));
         history.unshift(itemPayload);
         history = history.slice(0, MAX_HISTORY_ITEMS);
         localStorage.setItem(getScopedKey(WATCHED_HISTORY_KEY), JSON.stringify(history));
         syncToFirestore(getScopedKey(WATCHED_HISTORY_KEY), history);
 
         let continueWatching = getContinueWatchingList();
-        continueWatching = continueWatching.filter(item => !(item.id === itemPayload.id && item.type === itemPayload.type));
+        continueWatching = continueWatching.filter(item => !(Number(item.id) === itemPayload.id && normalizeMediaType(item.type) === itemPayload.type));
         continueWatching.unshift(itemPayload);
+        continueWatching = continueWatching.slice(0, MAX_HISTORY_ITEMS);
         localStorage.setItem(getScopedKey(CONTINUE_WATCHING_KEY), JSON.stringify(continueWatching));
         syncToFirestore(getScopedKey(CONTINUE_WATCHING_KEY), continueWatching);
     } catch (error) {
@@ -260,17 +294,24 @@ export function getContinueWatchingList() {
     }
 }
 
-export function removeFromContinueWatching(id) {
+export function removeFromContinueWatching(id, type = null) {
     const numId = Number(id);
     if (!numId) return;
+    const cleanType = type ? normalizeMediaType(type) : null;
+
+    const matchPredicate = (item) =>
+        !(Number(item.id) === numId && (!cleanType || normalizeMediaType(item.type || item.media_type) === cleanType));
 
     try {
-        let list = getContinueWatchingList();
-        list = list.filter(item => Number(item.id) !== numId);
-        localStorage.setItem(getScopedKey(CONTINUE_WATCHING_KEY), JSON.stringify(list));
-        syncToFirestore(getScopedKey(CONTINUE_WATCHING_KEY), list);
+        const continueList = getContinueWatchingList().filter(matchPredicate);
+        localStorage.setItem(getScopedKey(CONTINUE_WATCHING_KEY), JSON.stringify(continueList));
+        syncToFirestore(getScopedKey(CONTINUE_WATCHING_KEY), continueList);
+
+        const historyList = getWatchedHistory().filter(matchPredicate);
+        localStorage.setItem(getScopedKey(WATCHED_HISTORY_KEY), JSON.stringify(historyList));
+        syncToFirestore(getScopedKey(WATCHED_HISTORY_KEY), historyList);
     } catch (error) {
-        console.error(`Erro ao remover item ${id} da lista "Continuar Assistindo":`, error);
+        console.error(`Erro ao remover item ${id} do histórico:`, error);
     }
 }
 
@@ -290,7 +331,8 @@ export function getMyList() {
 
 export function isItemInMyList(id, type) {
     const list = getMyList();
-    return list.some(item => Number(item.id) === Number(id) && item.type === type);
+    const cleanType = normalizeMediaType(type);
+    return list.some(item => Number(item.id) === Number(id) && normalizeMediaType(item.type || item.media_type) === cleanType);
 }
 
 export function saveToMyList(itemData) {
@@ -299,10 +341,20 @@ export function saveToMyList(itemData) {
         return;
     }
 
+    const cleanType = normalizeMediaType(itemData.type);
     try {
         let list = getMyList();
-        if (!isItemInMyList(itemData.id, itemData.type)) {
-            list.unshift(itemData);
+        if (!isItemInMyList(itemData.id, cleanType)) {
+            const enrichedItem = {
+                ...itemData,
+                id: Number(itemData.id),
+                type: cleanType,
+                media_type: cleanType,
+                backdrop_path: itemData.backdrop_path || '',
+                vote_average: itemData.vote_average ?? null,
+                release_date: itemData.release_date || itemData.first_air_date || ''
+            };
+            list.unshift(enrichedItem);
             localStorage.setItem(getScopedKey(MY_LIST_KEY), JSON.stringify(list));
             syncToFirestore(getScopedKey(MY_LIST_KEY), list);
         }
@@ -312,9 +364,10 @@ export function saveToMyList(itemData) {
 }
 
 export function removeFromMyList(id, type) {
+    const cleanType = normalizeMediaType(type);
     try {
         let list = getMyList();
-        list = list.filter(item => !(Number(item.id) === Number(id) && item.type === type));
+        list = list.filter(item => !(Number(item.id) === Number(id) && normalizeMediaType(item.type || item.media_type) === cleanType));
         localStorage.setItem(getScopedKey(MY_LIST_KEY), JSON.stringify(list));
         syncToFirestore(getScopedKey(MY_LIST_KEY), list);
     } catch (error) {
@@ -338,7 +391,8 @@ export function clearMyList() {
 export function getWatchedEpisodes() {
     try {
         const episodesJson = localStorage.getItem(getScopedKey(WATCHED_EPISODES_KEY));
-        return episodesJson ? JSON.parse(episodesJson) : [];
+        const parsed = episodesJson ? JSON.parse(episodesJson) : [];
+        return Array.isArray(parsed) ? parsed.filter(ep => ep && normalizeMediaType(ep.type) === 'tv') : [];
     } catch (error) {
         console.error("Erro ao ler histórico de episódios:", error);
         return [];
@@ -346,8 +400,7 @@ export function getWatchedEpisodes() {
 }
 
 export function saveWatchedEpisode(itemData) {
-    if (!itemData || !itemData.id || !itemData.type) {
-        console.warn("[saveWatchedEpisode] Dados incompletos para salvar:", itemData);
+    if (!itemData || !itemData.id || normalizeMediaType(itemData.type) !== 'tv' || !itemData.season || !itemData.episode) {
         return;
     }
 
@@ -363,7 +416,7 @@ export function saveWatchedEpisode(itemData) {
 
         const episodePayload = {
             id: seriesId,
-            type: itemData.type,
+            type: 'tv',
             season: seasonNum,
             episode: episodeNum,
             watchedAt: new Date().toISOString()
@@ -406,10 +459,37 @@ export function clearAllHistory() {
 //  NOTIFICAÇÕES & INBOX
 // ========================================================================
 
+export function getDismissedNotifIds() {
+    try {
+        const json = localStorage.getItem(getScopedKey(DISMISSED_NOTIFS_KEY));
+        return json ? JSON.parse(json) : [];
+    } catch {
+        return [];
+    }
+}
+
+export function dismissManyNotifIds(ids = []) {
+    try {
+        const cleanIds = ids.filter(Boolean);
+        if (cleanIds.length === 0) return;
+        const current = getDismissedNotifIds();
+        const merged = Array.from(new Set([...cleanIds, ...current])).slice(0, 100);
+        localStorage.setItem(getScopedKey(DISMISSED_NOTIFS_KEY), JSON.stringify(merged));
+    } catch (error) {
+        console.error("Erro ao registrar notificações dispensadas:", error);
+    }
+}
+
+export function dismissNotifId(uniqueId) {
+    if (!uniqueId) return;
+    dismissManyNotifIds([uniqueId]);
+}
+
 export function getInbox() {
     try {
         const inboxJson = localStorage.getItem(getScopedKey(INBOX_KEY));
-        return inboxJson ? JSON.parse(inboxJson) : [];
+        const parsed = inboxJson ? JSON.parse(inboxJson) : [];
+        return Array.isArray(parsed) ? parsed.filter(item => item && item.title) : [];
     } catch (error) {
         console.error("Erro ao ler caixa de entrada:", error);
         return [];
@@ -417,25 +497,34 @@ export function getInbox() {
 }
 
 export function saveToInbox(notificationItem) {
-    if (!notificationItem) return;
+    if (!notificationItem || !notificationItem.title) return false;
     try {
+        const dismissed = getDismissedNotifIds();
+        if (notificationItem.uniqueId && dismissed.includes(notificationItem.uniqueId)) {
+            return false;
+        }
         let inbox = getInbox();
         if (notificationItem.uniqueId) {
             inbox = inbox.filter(item => item.uniqueId !== notificationItem.uniqueId);
         }
         inbox.unshift(notificationItem);
-        inbox = inbox.slice(0, 30);
+        inbox = inbox.slice(0, 15);
         localStorage.setItem(getScopedKey(INBOX_KEY), JSON.stringify(inbox));
+        window.dispatchEvent(new CustomEvent('fudidoFlixStorageUpdated', { detail: { key: 'Inbox' } }));
+        return true;
     } catch (error) {
         console.error("Erro ao salvar na caixa de entrada:", error);
+        return false;
     }
 }
 
 export function removeFromInbox(uniqueId) {
     try {
+        if (uniqueId) dismissNotifId(uniqueId);
         let inbox = getInbox();
         inbox = inbox.filter(item => item.uniqueId !== uniqueId);
         localStorage.setItem(getScopedKey(INBOX_KEY), JSON.stringify(inbox));
+        window.dispatchEvent(new CustomEvent('fudidoFlixStorageUpdated', { detail: { key: 'Inbox' } }));
     } catch (error) {
         console.error("Erro ao remover item da caixa de entrada:", error);
     }
@@ -443,7 +532,12 @@ export function removeFromInbox(uniqueId) {
 
 export function clearInbox() {
     try {
+        const currentIds = getInbox().map(item => item.uniqueId).filter(Boolean);
+        if (currentIds.length > 0) {
+            dismissManyNotifIds(currentIds);
+        }
         localStorage.removeItem(getScopedKey(INBOX_KEY));
+        window.dispatchEvent(new CustomEvent('fudidoFlixStorageUpdated', { detail: { key: 'Inbox' } }));
     } catch (error) {
         console.error("Erro ao limpar caixa de entrada:", error);
     }
@@ -457,11 +551,27 @@ export function getLastCheck() {
     }
 }
 
-export function setLastCheck() {
+export function setLastCheck(isoString = null) {
     try {
-        localStorage.setItem(getScopedKey(LAST_CHECK_KEY), new Date().toISOString());
+        localStorage.setItem(getScopedKey(LAST_CHECK_KEY), isoString || new Date().toISOString());
     } catch (error) {
         console.error("Erro ao definir data do último check:", error);
+    }
+}
+
+export function getLastDailyNotifDate() {
+    try {
+        return localStorage.getItem(getScopedKey(LAST_DAILY_NOTIF_KEY));
+    } catch {
+        return null;
+    }
+}
+
+export function setLastDailyNotifDate(dateStr) {
+    try {
+        localStorage.setItem(getScopedKey(LAST_DAILY_NOTIF_KEY), dateStr);
+    } catch (error) {
+        console.error("Erro ao salvar data da notificação diária:", error);
     }
 }
 

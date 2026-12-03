@@ -198,6 +198,18 @@ export default function NetflixHoverCard({
     };
   }, [isLandscape, item.id, itemType, cacheKey]);
 
+  // Lazily fetch official TMDB title logo when portrait card expands on hover
+  useEffect(() => {
+    if (!isExpanded || logoUrl !== undefined || !item.id) return;
+    let cancelled = false;
+    fetchLogoForItem(itemType, item.id).then((url) => {
+      if (!cancelled) setLogoUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isExpanded, logoUrl, item.id, itemType]);
+
   useEffect(() => {
     if (!isExpanded) return;
     const closeOnScroll = () => setIsExpanded(false);
@@ -464,7 +476,22 @@ export default function NetflixHoverCard({
                   alt={titleText}
                   className="w-full h-full object-cover object-top"
                 />
-                <div className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[#181818] via-[#181818]/45 to-transparent pointer-events-none" />
+                <div className="absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-[#181818] via-[#181818]/65 to-transparent pointer-events-none" />
+
+                {/* Official TMDB Title Logo (or fallback headline) at bottom of expanded card */}
+                <div className="absolute bottom-3 left-3.5 right-3.5 pointer-events-none z-10">
+                  {logoUrl ? (
+                    <img
+                      src={logoUrl}
+                      alt={titleText}
+                      className="max-h-12 max-w-[82%] object-contain object-left-bottom drop-shadow-[0_4px_12px_rgba(0,0,0,0.95)] animate-fade-in"
+                    />
+                  ) : (
+                    <h4 className="text-white font-bold text-sm leading-tight line-clamp-1 drop-shadow-md">
+                      {titleText}
+                    </h4>
+                  )}
+                </div>
 
                 {showRemoveButton && (
                   <button
@@ -482,7 +509,7 @@ export default function NetflixHoverCard({
                 )}
 
                 {showProgress && (
-                  <div className="absolute inset-x-0 bottom-0 h-[3px] bg-zinc-700/90 pointer-events-none z-10">
+                  <div className="absolute inset-x-0 bottom-0 h-[3px] bg-zinc-700/90 pointer-events-none z-20">
                     <div className="h-full bg-[#E50914]" style={{ width: `${progressWidth}%` }} />
                   </div>
                 )}
@@ -527,12 +554,6 @@ export default function NetflixHoverCard({
                   <ChevronDown className="w-4 h-4" />
                 </button>
               </div>
-
-              {!isLandscape && (
-                <h4 className="text-white font-bold text-sm leading-tight line-clamp-1">
-                  {titleText}
-                </h4>
-              )}
 
               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
                 <span className="text-[#46d369] font-bold">{relevance}% relevante</span>

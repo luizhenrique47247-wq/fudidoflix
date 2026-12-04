@@ -17,7 +17,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js';
 
 // ============================================================================
-// CONFIGURAÇÃO FIREBASE, ICE SERVERS E HYPERBEAM
+// CONFIGURAÇÃO FIREBASE, ICE SERVERS, HYPERBEAM E MODO TESTE LOCALHOST
 // ============================================================================
 const FIREBASE_CONFIG = {
   apiKey: 'AIzaSyAXpaUme6nz6uxlnHSB8BPFwgEMZkui58A',
@@ -33,39 +33,219 @@ const ADMIN_EMAIL = 'admin@fudidoflix.app';
 const HYPERBEAM_DEFAULT_API_KEY = 'sk_live_32jD_MopTyCDqizIviENzu3NxtocjYSu8cN3xhXRoTE';
 const STALE_PEER_MS = 26000;
 const HEARTBEAT_MS = 8000;
+const TMDB_API_KEY = '04c35731a5ee918f014970082a0088b1';
+const FIXED_ROOM_SLUG = 'meu-coracao';
+
+const urlParams = new URLSearchParams(window.location.search);
+const IS_LOCALHOST =
+  window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+const IS_LOOPBACK_TEST = IS_LOCALHOST && urlParams.get('testmode') === 'loopback';
+const TEST_PEER_PARAM = (urlParams.get('peer') || '').replace(/[^a-zA-Z0-9_-]/g, '');
 
 const RTC_CONFIG = {
   iceCandidatePoolSize: 6,
-  iceServers: [
-    {
-      urls: [
-        'stun:stun.l.google.com:19302',
-        'stun:stun1.l.google.com:19302',
-        'stun:stun2.l.google.com:19302',
-        'stun:stun.cloudflare.com:3478'
+  iceServers: IS_LOOPBACK_TEST
+    ? []
+    : [
+        {
+          urls: [
+            'stun:stun.l.google.com:19302',
+            'stun:stun1.l.google.com:19302',
+            'stun:stun2.l.google.com:19302',
+            'stun:stun.cloudflare.com:3478'
+          ]
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:80',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        }
       ]
-    },
-    {
-      urls: 'turn:openrelay.metered.ca:80',
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
-    },
-    {
-      urls: 'turn:openrelay.metered.ca:443',
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
-    },
-    {
-      urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
-    }
-  ]
 };
 
 const fbApp = !getApps().length ? initializeApp(FIREBASE_CONFIG) : getApp();
 const db = getFirestore(fbApp);
 const auth = getAuth(fbApp);
+
+// ============================================================================
+// TRANSPORTE DE SINALIZAÇÃO DESACOPLADO (FIRESTORE / LOOPBACK LOCALHOST)
+// ============================================================================
+function createLoopbackTransport() {
+  const CHANNEL_NAME = 'cine_amor_loopback_v3';
+  const DELETE_SENTINEL = { __cineDeleteField: true };
+  const docs = new Map();
+  const listeners = new Map();
+  const bc = new BroadcastChannel(CHANNEL_NAME);
+  const mySenderTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
+  const deepClone = (obj) => {
+    if (obj === null || typeof obj !== 'object') return obj;
+    if (Array.isArray(obj)) return obj.map(deepClone);
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = deepClone(v);
+    }
+    return out;
+  };
+
+  const isPlainObj = (val) => val !== null && typeof val === 'object' && !Array.isArray(val);
+
+  const applyDotAndMerge = (target, patch, merge = true) => {
+    const base = merge && isPlainObj(target) ? deepClone(target) : {};
+    for (const [rawKey, rawVal] of Object.entries(patch || {})) {
+      if (rawKey.includes('.')) {
+        const parts = rawKey.split('.');
+        let cursor = base;
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (!isPlainObj(cursor[parts[i]])) cursor[parts[i]] = {};
+          cursor = cursor[parts[i]];
+        }
+        const leaf = parts[parts.length - 1];
+        if (isPlainObj(rawVal) && rawVal.__cineDeleteField) {
+          delete cursor[leaf];
+        } else {
+          cursor[leaf] = deepClone(rawVal);
+        }
+      } else if (isPlainObj(rawVal) && rawVal.__cineDeleteField) {
+        delete base[rawKey];
+      } else if (merge && isPlainObj(rawVal) && isPlainObj(base[rawKey])) {
+        base[rawKey] = applyDotAndMerge(base[rawKey], rawVal, true);
+      } else {
+        base[rawKey] = deepClone(rawVal);
+      }
+    }
+    return base;
+  };
+
+  const notify = (docKey) => {
+    const set = listeners.get(docKey);
+    if (!set) return;
+    const raw = docs.get(docKey);
+    const snap = {
+      exists: () => raw !== undefined,
+      data: () => (raw !== undefined ? deepClone(raw) : undefined)
+    };
+    set.forEach((fn) => {
+      try {
+        fn(snap);
+      } catch (err) {
+        console.warn('Loopback listener error:', err);
+      }
+    });
+  };
+
+  const applyRemoteOp = (docKey, value) => {
+    if (value === undefined || value === null) {
+      docs.delete(docKey);
+    } else {
+      docs.set(docKey, deepClone(value));
+    }
+    notify(docKey);
+  };
+
+  bc.onmessage = (ev) => {
+    const msg = ev.data;
+    if (!msg || msg.sender === mySenderTag) return;
+    if (msg.kind === 'doc_update') {
+      applyRemoteOp(msg.docKey, msg.value);
+    } else if (msg.kind === 'sync_request') {
+      const dump = [];
+      docs.forEach((val, key) => dump.push([key, deepClone(val)]));
+      if (dump.length > 0) {
+        bc.postMessage({ kind: 'sync_snapshot', sender: mySenderTag, dump });
+      }
+    } else if (msg.kind === 'sync_snapshot' && Array.isArray(msg.dump)) {
+      for (const [key, val] of msg.dump) {
+        if (key.includes('_presence_') && isPlainObj(val?.peers) && isPlainObj(docs.get(key)?.peers)) {
+          const merged = applyDotAndMerge(docs.get(key), val, true);
+          applyRemoteOp(key, merged);
+        } else if (!docs.has(key)) {
+          applyRemoteOp(key, val);
+        }
+      }
+    }
+  };
+
+  bc.postMessage({ kind: 'sync_request', sender: mySenderTag });
+
+  return {
+    isLoopback: true,
+    deleteFieldSentinel: () => DELETE_SENTINEL,
+    async setDoc(docKey, data, options = {}) {
+      const next = applyDotAndMerge(docs.get(docKey), data, Boolean(options?.merge));
+      docs.set(docKey, next);
+      notify(docKey);
+      bc.postMessage({ kind: 'doc_update', sender: mySenderTag, docKey, value: deepClone(next) });
+    },
+    async updateDoc(docKey, patch) {
+      const cur = docs.get(docKey) || {};
+      const next = applyDotAndMerge(cur, patch, true);
+      docs.set(docKey, next);
+      notify(docKey);
+      bc.postMessage({ kind: 'doc_update', sender: mySenderTag, docKey, value: deepClone(next) });
+    },
+    async deleteDoc(docKey) {
+      docs.delete(docKey);
+      notify(docKey);
+      bc.postMessage({ kind: 'doc_update', sender: mySenderTag, docKey, value: null });
+    },
+    onSnapshot(docKey, onNext) {
+      if (!listeners.has(docKey)) listeners.set(docKey, new Set());
+      listeners.get(docKey).add(onNext);
+      queueMicrotask(() => {
+        const raw = docs.get(docKey);
+        onNext({
+          exists: () => raw !== undefined,
+          data: () => (raw !== undefined ? deepClone(raw) : undefined)
+        });
+      });
+      return () => {
+        const set = listeners.get(docKey);
+        if (set) {
+          set.delete(onNext);
+          if (set.size === 0) listeners.delete(docKey);
+        }
+      };
+    }
+  };
+}
+
+function createFirestoreTransport() {
+  return {
+    isLoopback: false,
+    deleteFieldSentinel: () => deleteField(),
+    setDoc(docKey, data, options) {
+      return setDoc(doc(db, DATA_COLLECTION, docKey), data, options);
+    },
+    updateDoc(docKey, patch) {
+      return updateDoc(doc(db, DATA_COLLECTION, docKey), patch);
+    },
+    deleteDoc(docKey) {
+      return deleteDoc(doc(db, DATA_COLLECTION, docKey));
+    },
+    onSnapshot(docKey, onNext, onErr) {
+      return onSnapshot(doc(db, DATA_COLLECTION, docKey), onNext, onErr);
+    }
+  };
+}
+
+const transport = IS_LOOPBACK_TEST ? createLoopbackTransport() : createFirestoreTransport();
+
+// Documentos isolados no Firestore para eliminar corridas de heartbeat vs SDP
+const presenceDocKey = () => `cine_amor_presence_${FIXED_ROOM_SLUG}`;
+const callDocKey = (peerId) => `cine_amor_call_${FIXED_ROOM_SLUG}_${peerId}`;
+const screenTxDocKey = () => `cine_amor_screen_tx_${FIXED_ROOM_SLUG}`;
+const screenRxDocKey = () => `cine_amor_screen_rx_${FIXED_ROOM_SLUG}`;
 
 // ============================================================================
 // PERFIL PADRÃO INTEGRADO AO FUDIDOFLIX
@@ -83,28 +263,35 @@ function getFudidoFlixActiveProfile() {
   return null;
 }
 
-const TMDB_API_KEY = '04c35731a5ee918f014970082a0088b1';
-const FIXED_ROOM_SLUG = 'meu-coracao';
+function generateFreshPeerId() {
+  const rand = Math.random().toString(36).slice(2, 7);
+  const stamp = Date.now().toString(36);
+  if (IS_LOOPBACK_TEST && TEST_PEER_PARAM) {
+    return `test_${TEST_PEER_PARAM}_${stamp}_${rand}`;
+  }
+  return `p_${stamp}_${rand}`;
+}
 
 const ffProfile = getFudidoFlixActiveProfile();
-const savedName = localStorage.getItem('cinema_user_name');
-const savedAvatar = localStorage.getItem('cinema_avatar_url');
+const savedName = IS_LOOPBACK_TEST ? null : localStorage.getItem('cinema_user_name');
+const savedAvatar = IS_LOOPBACK_TEST ? null : localStorage.getItem('cinema_avatar_url');
+
+const initialDisplayName = (() => {
+  if (IS_LOOPBACK_TEST && TEST_PEER_PARAM) {
+    return TEST_PEER_PARAM.charAt(0).toUpperCase() + TEST_PEER_PARAM.slice(1);
+  }
+  return savedName !== null ? savedName : ffProfile?.name || '';
+})();
 
 // ============================================================================
-// ESTADO GLOBAL
+// ESTADO GLOBAL (DUAL PEERCONNECTION: callPc + screenPc)
 // ============================================================================
 const state = {
   user: {
-    id:
-      sessionStorage.getItem('cine_amor_peer_id') ||
-      (() => {
-        const pid = 'p_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
-        sessionStorage.setItem('cine_amor_peer_id', pid);
-        return pid;
-      })(),
-    customName: savedName !== null ? savedName : ffProfile?.name || '',
+    id: generateFreshPeerId(),
+    customName: initialDisplayName,
     avatarUrl: savedAvatar !== null ? savedAvatar : ffProfile?.avatar || '',
-    color: localStorage.getItem('cinema_user_color') || '#e50914',
+    color: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_user_color')) || '#e50914',
     room: FIXED_ROOM_SLUG
   },
 
@@ -112,13 +299,13 @@ const state = {
   joinedAt: null,
   assignedRole: 'Usuário 1',
 
-  // Local states
+  // Local media flags
   isMuted: false,
   isDeafened: false,
   isCameraOn: false,
   isScreenSharing: false,
   hasScreenAudio: false,
-  screenQuality: localStorage.getItem('cinema_screen_quality') || 'hd',
+  screenQuality: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_screen_quality')) || 'hd',
   isVirtualBrowserActive: false,
   virtualBrowserEmbedUrl: null,
   virtualBrowserSessionId: null,
@@ -129,39 +316,62 @@ const state = {
   unreadChatCount: 0,
 
   // Volumes & Devices
-  movieVolume: Number(localStorage.getItem('cinema_movie_vol') ?? 100),
-  partnerVoiceVolume: Number(localStorage.getItem('cinema_voice_vol') ?? 100),
-  selectedMicId: localStorage.getItem('cinema_mic_id') || '',
-  selectedCamId: localStorage.getItem('cinema_cam_id') || '',
-  selectedSpeakerId: localStorage.getItem('cinema_speaker_id') || '',
+  movieVolume: Number((!IS_LOOPBACK_TEST && localStorage.getItem('cinema_movie_vol')) ?? 100),
+  partnerVoiceVolume: Number((!IS_LOOPBACK_TEST && localStorage.getItem('cinema_voice_vol')) ?? 100),
+  selectedMicId: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_mic_id')) || '',
+  selectedCamId: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_cam_id')) || '',
+  selectedSpeakerId: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_speaker_id')) || '',
 
-  // Media streams & tracks
+  // Media streams
   localMicStream: null,
   localCamStream: null,
   localScreenStream: null,
   precheckStream: null,
   precheckActive: false,
 
-  // WebRTC Connection & Fixed Transceiver Slots (mid 0=mic, 1=cam, 2=screenVideo, 3=screenAudio)
-  pc: null,
-  dataChannel: null,
-  transceivers: { mic: null, cam: null, screenVideo: null, screenAudio: null },
+  // Received remote tracks (isolados por PC: callPc -> mic/cam, screenPc -> screenVideo/screenAudio)
   remoteTracks: { mic: null, cam: null, screenVideo: null, screenAudio: null },
-  currentOfferId: null,
-  handledOfferId: null,
-  answeredOfferId: null,
-  appliedRemoteIceOfferId: null,
-  addedRemoteCandidates: new Set(),
-  pendingRemoteCandidates: [],
-  localIceCandidates: [],
-  iceFlushTimer: null,
-  iceDisconnectTimer: null,
-  signalingChain: Promise.resolve(),
 
-  // Firebase Listeners & Timers
-  roomUnsub: null,
-  remoteIceUnsub: null,
-  remoteIcePeerId: null,
+  // Connection 1: callPc (Voz + Câmera + DataChannel via Perfect Negotiation)
+  callPc: null,
+  dataChannel: null,
+  callSenders: { mic: null, cam: null },
+  callRemotePeerId: null,
+  callMakingOffer: false,
+  callIgnoreOffer: false,
+  callSettingRemoteAnswerPending: false,
+  callNeedsRenegotiation: false,
+  callLocalDescSeq: 0,
+  callLastHandledRemoteDescSeq: 0,
+  callIceEpoch: 1,
+  callRemoteIceEpoch: 0,
+  callReconnectNonce: 0,
+  remoteReconnectNonce: 0,
+  callLocalIceCandidates: [],
+  callPendingRemoteCandidates: [],
+  callAddedRemoteCandidates: new Set(),
+  callIceFlushTimer: null,
+  callIceDisconnectTimer: null,
+  callSignalingChain: Promise.resolve(),
+  remoteCallUnsub: null,
+  remoteCallPeerId: null,
+
+  // Connection 2: screenPc (Transmissão de Tela Dedicada Broadcaster -> Viewer)
+  screenPc: null,
+  screenRole: null, // 'broadcaster' | 'viewer' | null
+  currentScreenId: null,
+  screenTargetViewerId: null,
+  screenVideoSender: null,
+  screenLocalCandidates: [],
+  screenAddedRemoteCandidates: new Set(),
+  screenPendingRemoteCandidates: [],
+  screenIceFlushTimer: null,
+  screenSignalingChain: Promise.resolve(),
+  screenTxUnsub: null,
+  screenRxUnsub: null,
+
+  // Presence & Room Listeners
+  presenceUnsub: null,
   firebaseReady: false,
   lobbyPeers: {},
   remotePeerId: null,
@@ -177,14 +387,26 @@ const state = {
   // WebAudio
   audioCtx: null,
   micAnalyserStop: null,
-  remoteVadStop: null,
   voiceBoostSource: null,
   voiceBoostGain: null,
   alarmOscillators: [],
   alarmGainNode: null,
   alarmStopTimeout: null,
-  alarmLoopTimers: []
+  alarmLoopTimers: [],
+
+  // Synthetic stream cleanup refs (loopback QA only)
+  syntheticStops: new Map(),
+  runtimeErrors: []
 };
+
+if (IS_LOOPBACK_TEST) {
+  window.addEventListener('error', (ev) => {
+    state.runtimeErrors.push(String(ev.message || ev.error || 'Unknown error'));
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    state.runtimeErrors.push(String(ev.reason || 'Unhandled rejection'));
+  });
+}
 
 // ============================================================================
 // ELEMENTOS DOM
@@ -336,7 +558,7 @@ function showToast(msg) {
   el.toast.textContent = msg;
   el.toast.classList.add('show');
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.toast.classList.remove('show'), 3600);
+  toastTimer = setTimeout(() => el.toast.classList.remove('show'), 3800);
 }
 
 function getAudioCtx() {
@@ -495,6 +717,20 @@ function unlockAllAudio() {
   showToast('🔊 Áudio da sessão ativado!');
 }
 
+function attachStreamToVideo(videoEl, stream) {
+  if (!videoEl || !stream) return;
+  videoEl.muted = true;
+  videoEl.playsInline = true;
+  videoEl.autoplay = true;
+  if (videoEl.srcObject !== stream) {
+    videoEl.srcObject = stream;
+    videoEl.onloadedmetadata = () => {
+      videoEl.play().catch(() => {});
+    };
+  }
+  videoEl.play().catch(() => {});
+}
+
 function attachVuMeter(stream, barEl, onSpeechChange = null) {
   if (!stream || !stream.getAudioTracks().length) return null;
   try {
@@ -585,25 +821,152 @@ function renderAvatar(container, name, avatarUrl, bgColor) {
 }
 
 // ============================================================================
-// SDP OPTIMIZER (ÁUDIO ESTÉREO PARA O FILME + VOZ LIMPA NO MIC)
+// OTIMIZAÇÃO SEGURA DE SDP PARA TELA (ÁUDIO ESTÉREO DE ALTA QUALIDADE)
 // ============================================================================
-function optimizeSdpForCinema(sdp) {
+function optimizeScreenSdpForStereo(sdp) {
   if (!sdp) return sdp;
-  const sections = sdp.split(/(?=m=)/);
-  return sections
-    .map((sec) => {
-      if (!sec.startsWith('m=audio')) return sec;
-      const isScreenAudio = /a=mid:3\b/.test(sec);
-      const targetFmtp = isScreenAudio
-        ? 'stereo=1;sprop-stereo=1;maxaveragebitrate=160000;useinbandfec=1;cbr=0'
-        : 'useinbandfec=1;maxaveragebitrate=48000;dtx=1';
+  const lineSep = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r?\n/);
 
-      if (/a=fmtp:111 /.test(sec)) {
-        return sec.replace(/a=fmtp:111 .*/g, `a=fmtp:111 minptime=10;${targetFmtp}`);
-      }
-      return sec;
-    })
-    .join('');
+  let inAudio = false;
+  let opusPt = null;
+  for (const line of lines) {
+    if (line.startsWith('m=audio ')) {
+      inAudio = true;
+      continue;
+    }
+    if (line.startsWith('m=')) {
+      inAudio = false;
+      continue;
+    }
+    if (inAudio && !opusPt) {
+      const m = line.match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+      if (m) opusPt = m[1];
+    }
+  }
+
+  if (!opusPt) return sdp;
+
+  inAudio = false;
+  const out = lines.map((line) => {
+    if (line.startsWith('m=audio ')) inAudio = true;
+    else if (line.startsWith('m=')) inAudio = false;
+
+    if (inAudio && line.startsWith(`a=fmtp:${opusPt} `)) {
+      let cleaned = line
+        .replace(/;?stereo=\d+/g, '')
+        .replace(/;?sprop-stereo=\d+/g, '')
+        .replace(/;?maxaveragebitrate=\d+/g, '');
+      if (!cleaned.endsWith(' ')) cleaned += ';';
+      return `${cleaned}stereo=1;sprop-stereo=1;maxaveragebitrate=160000`;
+    }
+    return line;
+  });
+
+  return out.join(lineSep);
+}
+
+// ============================================================================
+// STREAMS SINTÉTICOS PARA QA AUTOMATIZADO EM LOCALHOST (?testmode=loopback)
+// ============================================================================
+function stopSyntheticHelper(stream) {
+  if (!stream) return;
+  const fn = state.syntheticStops.get(stream);
+  if (fn) {
+    try {
+      fn();
+    } catch {
+      // Ignore
+    }
+    state.syntheticStops.delete(stream);
+  }
+}
+
+function createSyntheticMicStream() {
+  const ctx = getAudioCtx();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  const dest = ctx.createMediaStreamDestination();
+  osc.type = 'sine';
+  osc.frequency.value = 210;
+  gain.gain.value = 0.004;
+  osc.connect(gain).connect(dest);
+  osc.start();
+  state.syntheticStops.set(dest.stream, () => {
+    try { osc.stop(); } catch {}
+    try { gain.disconnect(); } catch {}
+  });
+  return dest.stream;
+}
+
+function createSyntheticCameraStream() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 360;
+  const c2d = canvas.getContext('2d');
+  let frame = 0;
+  const draw = () => {
+    frame += 1;
+    c2d.fillStyle = '#181020';
+    c2d.fillRect(0, 0, canvas.width, canvas.height);
+    const x = 120 + ((frame * 5) % 400);
+    c2d.fillStyle = state.user.color || '#e50914';
+    c2d.beginPath();
+    c2d.arc(x, 180, 54, 0, Math.PI * 2);
+    c2d.fill();
+    c2d.fillStyle = '#ffffff';
+    c2d.font = 'bold 26px sans-serif';
+    c2d.fillText(`CAM ${getMyDisplayName()} #${frame}`, 28, 52);
+  };
+  draw();
+  const timer = setInterval(draw, 42);
+  const stream = canvas.captureStream(24);
+  state.syntheticStops.set(stream, () => clearInterval(timer));
+  return stream;
+}
+
+function createSyntheticScreenStream() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1280;
+  canvas.height = 720;
+  const c2d = canvas.getContext('2d');
+  let frame = 0;
+  const draw = () => {
+    frame += 1;
+    c2d.fillStyle = '#090b14';
+    c2d.fillRect(0, 0, canvas.width, canvas.height);
+    c2d.fillStyle = '#e50914';
+    c2d.fillRect((frame * 8) % (canvas.width - 220), 220, 220, 260);
+    c2d.fillStyle = '#46d369';
+    c2d.font = 'bold 44px sans-serif';
+    c2d.fillText(`CINE AMOR TELA • ${getMyDisplayName()} • F${frame}`, 60, 110);
+  };
+  draw();
+  const timer = setInterval(draw, 34);
+  const videoStream = canvas.captureStream(30);
+
+  const ctx = getAudioCtx();
+  const oscL = ctx.createOscillator();
+  const gain = ctx.createGain();
+  const dest = ctx.createMediaStreamDestination();
+  dest.channelCount = 2;
+  oscL.type = 'triangle';
+  oscL.frequency.value = 330;
+  gain.gain.value = 0.015;
+  oscL.connect(gain).connect(dest);
+  oscL.start();
+
+  const combined = new MediaStream([
+    ...videoStream.getVideoTracks(),
+    ...dest.stream.getAudioTracks()
+  ]);
+
+  state.syntheticStops.set(combined, () => {
+    clearInterval(timer);
+    try { oscL.stop(); } catch {}
+    try { gain.disconnect(); } catch {}
+  });
+  return combined;
 }
 
 // ============================================================================
@@ -683,7 +1046,7 @@ function applyAudioVolumes() {
     const canBoost =
       voicePct > 100 && state.audioCtx && state.audioCtx.state === 'running' && state.voiceBoostGain;
     if (canBoost) {
-      el.remoteMicAudio.muted = true; // Chromium jitter-buffer alive; WebAudio plays >100% cleanly
+      el.remoteMicAudio.muted = true; // Mantém buffer ativo no Chrome enquanto WebAudio amplifica >100%
       state.voiceBoostGain.gain.value = state.isDeafened ? 0 : voicePct / 100;
     } else {
       if (state.voiceBoostGain) state.voiceBoostGain.gain.value = 0;
@@ -699,24 +1062,16 @@ function ensureVoiceBoostGraph(micStream) {
     const ctx = getAudioCtx();
     if (!ctx) return;
     if (state.voiceBoostSource) {
-      try {
-        state.voiceBoostSource.disconnect();
-      } catch {
-        // Ignore
-      }
+      try { state.voiceBoostSource.disconnect(); } catch {}
       state.voiceBoostSource = null;
     }
     if (state.voiceBoostGain) {
-      try {
-        state.voiceBoostGain.disconnect();
-      } catch {
-        // Ignore
-      }
+      try { state.voiceBoostGain.disconnect(); } catch {}
       state.voiceBoostGain = null;
     }
     const src = ctx.createMediaStreamSource(micStream);
     const gain = ctx.createGain();
-    gain.gain.value = 0; // Active only when >100%
+    gain.gain.value = 0;
     src.connect(gain).connect(ctx.destination);
     state.voiceBoostSource = src;
     state.voiceBoostGain = gain;
@@ -726,16 +1081,17 @@ function ensureVoiceBoostGraph(micStream) {
 }
 
 /**
- * Sincroniza todos os elementos de vídeo/áudio com o estado real dos tracks.
- * Garante que Câmera e Transmissão de Tela NUNCA se misturem.
+ * Sincroniza todos os elementos de vídeo/áudio com os tracks isolados por PeerConnection.
+ * callPc alimenta APENAS #remoteMicAudio e #remoteCamVideo.
+ * screenPc alimenta APENAS #screenVideo e #remoteScreenAudio.
  */
 function applyRemoteMediaRender() {
   if (!state.inCall) return;
 
-  // 1. Microfone do parceiro (Slot 0) -> sempre em #remoteMicAudio
-  if (state.remoteTracks.mic && el.remoteMicAudio) {
-    const currentTrack = el.remoteMicAudio.srcObject?.getAudioTracks?.()[0];
-    if (currentTrack !== state.remoteTracks.mic) {
+  // 1. Voz do parceiro (callPc audio) -> SEMPRE em #remoteMicAudio
+  if (state.remoteTracks.mic && state.remoteTracks.mic.readyState === 'live' && el.remoteMicAudio) {
+    const curMic = el.remoteMicAudio.srcObject?.getAudioTracks?.()[0];
+    if (curMic !== state.remoteTracks.mic) {
       const micStream = new MediaStream([state.remoteTracks.mic]);
       el.remoteMicAudio.srcObject = micStream;
       ensureVoiceBoostGraph(micStream);
@@ -746,55 +1102,69 @@ function applyRemoteMediaRender() {
     el.remoteMicAudio.srcObject = null;
   }
 
-  // 2. Câmera do parceiro (Slot 1) -> somente #remoteCamVideo
-  const remoteCamOn = Boolean(state.remotePeer?.isCameraOn);
-  if (remoteCamOn && state.remoteTracks.cam) {
-    const curCamTrack = el.remoteCamVideo.srcObject?.getVideoTracks?.()[0];
-    if (curCamTrack !== state.remoteTracks.cam) {
-      el.remoteCamVideo.srcObject = new MediaStream([state.remoteTracks.cam]);
-      el.remoteCamVideo.muted = true;
-      el.remoteCamVideo.play().catch(() => {});
-    }
+  // 2. Câmera do parceiro (callPc video) -> SEMPRE em #remoteCamVideo
+  const camTrack = state.remoteTracks.cam;
+  const camTrackLive = Boolean(camTrack && camTrack.readyState === 'live');
+  const remoteWantsCam =
+    state.remotePeer?.isCameraOn !== undefined
+      ? Boolean(state.remotePeer.isCameraOn)
+      : Boolean(camTrackLive && !camTrack.muted);
+
+  if (remoteWantsCam && camTrackLive) {
+    const curCam = el.remoteCamVideo.srcObject?.getVideoTracks?.()[0];
+    const camStream = curCam === camTrack ? el.remoteCamVideo.srcObject : new MediaStream([camTrack]);
+    attachStreamToVideo(el.remoteCamVideo, camStream);
     el.remoteAvatarPlaceholder.style.display = 'none';
   } else {
-    if (el.remoteCamVideo.srcObject) el.remoteCamVideo.srcObject = null;
-    el.remoteAvatarPlaceholder.style.display = 'flex';
+    if (el.remoteCamVideo && el.remoteCamVideo.srcObject) el.remoteCamVideo.srcObject = null;
+    if (el.remoteAvatarPlaceholder) el.remoteAvatarPlaceholder.style.display = 'flex';
   }
 
-  // 3 & 4. Telona principal (Tela local OU Tela do parceiro OU Hyperbeam OU Standby)
+  // 3. Telona principal: Tela Local > Tela Remota (screenPc) > Hyperbeam > Standby
+  const screenVidTrack = state.remoteTracks.screenVideo;
+  const screenAudTrack = state.remoteTracks.screenAudio;
+  const remoteScreenLive = Boolean(
+    state.screenRole === 'viewer' &&
+      screenVidTrack &&
+      screenVidTrack.readyState === 'live' &&
+      state.remotePeer?.isScreenSharing !== false
+  );
+
   if (state.isScreenSharing && state.localScreenStream) {
     el.mainCinemaScreen.classList.add('live');
-    if (el.screenVideo.srcObject !== state.localScreenStream) {
-      el.screenVideo.srcObject = state.localScreenStream;
+    attachStreamToVideo(el.screenVideo, state.localScreenStream);
+    if (el.remoteScreenAudio && el.remoteScreenAudio.srcObject) {
+      el.remoteScreenAudio.srcObject = null;
     }
-    el.screenVideo.muted = true; // Transmissor NUNCA ouve eco do próprio vídeo
-    el.screenVideo.play().catch(() => {});
     updateScreenLiveBadge(true, state.hasScreenAudio, true);
-  } else if (state.remotePeer?.isScreenSharing && state.remoteTracks.screenVideo) {
+  } else if (remoteScreenLive) {
     el.mainCinemaScreen.classList.add('live');
     const curScreenVid = el.screenVideo.srcObject?.getVideoTracks?.()[0];
-    if (curScreenVid !== state.remoteTracks.screenVideo) {
-      el.screenVideo.srcObject = new MediaStream([state.remoteTracks.screenVideo]);
-      el.screenVideo.muted = true; // Vídeo sempre mudo para o autoplay nunca travar
-      el.screenVideo.play().catch(() => {});
-    }
+    const scrStream =
+      curScreenVid === screenVidTrack ? el.screenVideo.srcObject : new MediaStream([screenVidTrack]);
+    attachStreamToVideo(el.screenVideo, scrStream);
 
-    if (state.remoteTracks.screenAudio && state.remotePeer?.hasScreenAudio) {
+    const hasAudio = Boolean(
+      screenAudTrack &&
+        screenAudTrack.readyState === 'live' &&
+        (state.remotePeer?.hasScreenAudio ?? true)
+    );
+    if (hasAudio) {
       const curScreenAud = el.remoteScreenAudio.srcObject?.getAudioTracks?.()[0];
-      if (curScreenAud !== state.remoteTracks.screenAudio) {
-        el.remoteScreenAudio.srcObject = new MediaStream([state.remoteTracks.screenAudio]);
+      if (curScreenAud !== screenAudTrack) {
+        el.remoteScreenAudio.srcObject = new MediaStream([screenAudTrack]);
         applyAudioVolumes();
         safePlayAudio(el.remoteScreenAudio);
       }
-    } else if (el.remoteScreenAudio.srcObject) {
+    } else if (el.remoteScreenAudio && el.remoteScreenAudio.srcObject) {
       el.remoteScreenAudio.srcObject = null;
     }
 
-    updateScreenLiveBadge(false, Boolean(state.remotePeer?.hasScreenAudio), true);
+    updateScreenLiveBadge(false, hasAudio, true);
   } else if (!state.isVirtualBrowserActive) {
     el.mainCinemaScreen.classList.remove('live');
-    if (el.screenVideo.srcObject) el.screenVideo.srcObject = null;
-    if (el.remoteScreenAudio.srcObject) el.remoteScreenAudio.srcObject = null;
+    if (el.screenVideo && el.screenVideo.srcObject) el.screenVideo.srcObject = null;
+    if (el.remoteScreenAudio && el.remoteScreenAudio.srcObject) el.remoteScreenAudio.srcObject = null;
     updateScreenLiveBadge(false, false, false);
   }
 
@@ -832,23 +1202,13 @@ function updateRtcStatusUI(label, statusKind = 'waiting') {
   el.rtcDot.className = `rtc-dot ${statusKind}`;
 }
 
-// ============================================================================
-// WEBRTC PEERCONNECTION (4 SLOTS FIXOS + DATACHANNEL + AUTO-RECOVERY)
-// ============================================================================
-function getCurrentTrackForSlot(slot) {
-  if (slot === 'mic') return state.localMicStream?.getAudioTracks?.()[0] || null;
-  if (slot === 'cam') return state.localCamStream?.getVideoTracks?.()[0] || null;
-  if (slot === 'screenVideo') return state.localScreenStream?.getVideoTracks?.()[0] || null;
-  if (slot === 'screenAudio') return state.localScreenStream?.getAudioTracks?.()[0] || null;
-  return null;
-}
-
 async function applyScreenVideoQualityParams(sender) {
   if (!sender || typeof sender.getParameters !== 'function') return;
   try {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) {
-      params.encodings = [{}];
+      // Chromium só permite setParameters em encodings negociados pelo SDP
+      return;
     }
     const isHd = state.screenQuality === 'hd';
     params.encodings[0].maxBitrate = isHd ? 5_000_000 : 2_200_000;
@@ -856,10 +1216,13 @@ async function applyScreenVideoQualityParams(sender) {
     params.degradationPreference = 'maintain-framerate';
     await sender.setParameters(params);
   } catch (err) {
-    console.warn('Aviso ao aplicar parâmetros de bitrate de tela:', err);
+    console.warn('Aviso ao ajustar bitrate da tela:', err);
   }
 }
 
+// ============================================================================
+// DATACHANNEL E MENSAGENS DE CONTROLE P2P
+// ============================================================================
 function sendControlMessage(type, payload = {}) {
   if (state.dataChannel && state.dataChannel.readyState === 'open') {
     try {
@@ -887,7 +1250,8 @@ function buildMyPresencePayload() {
     isScreenSharing: state.isScreenSharing,
     hasScreenAudio: state.hasScreenAudio,
     isVirtualBrowserActive: state.isVirtualBrowserActive,
-    virtualBrowserEmbedUrl: state.virtualBrowserEmbedUrl || null
+    virtualBrowserEmbedUrl: state.virtualBrowserEmbedUrl || null,
+    reconnectNonce: state.callReconnectNonce
   };
 }
 
@@ -896,6 +1260,20 @@ function syncStateToPartner() {
   sendControlMessage('state', payload);
   if (state.inCall && state.firebaseReady) {
     writeMyPresence(payload);
+  }
+}
+
+function handleRemoteStateUpdate(remoteData) {
+  if (!remoteData) return;
+  const wasScreen = state.remotePeer?.isScreenSharing;
+  state.remotePeer = { ...(state.remotePeer || {}), ...remoteData };
+  updateProfileVisuals();
+  applyRemoteMediaRender();
+
+  if (!wasScreen && state.remotePeer.isScreenSharing) {
+    showToast('🍿 O filme começou na telona!');
+  } else if (wasScreen && !state.remotePeer.isScreenSharing && !state.isScreenSharing) {
+    showToast('📺 Transmissão encerrada.');
   }
 }
 
@@ -933,7 +1311,7 @@ function setupDataChannel(dc) {
       const label = state.lastRouteType.includes('TURN')
         ? `TURN Relay • ${state.lastRttMs}ms`
         : `P2P Direto • ${state.lastRttMs}ms`;
-      if (state.pc?.iceConnectionState === 'connected' || state.pc?.iceConnectionState === 'completed') {
+      if (state.callPc?.iceConnectionState === 'connected' || state.callPc?.iceConnectionState === 'completed') {
         updateRtcStatusUI(label, 'connected');
       }
       updateDiagnosticsUI();
@@ -964,33 +1342,17 @@ function setupDataChannel(dc) {
   };
 }
 
-function handleRemoteStateUpdate(remoteData) {
-  if (!remoteData) return;
-  const wasScreen = state.remotePeer?.isScreenSharing;
-  const wasCam = state.remotePeer?.isCameraOn;
-
-  state.remotePeer = { ...(state.remotePeer || {}), ...remoteData };
-  updateProfileVisuals();
-  applyRemoteMediaRender();
-
-  if (!wasScreen && state.remotePeer.isScreenSharing) {
-    showToast('🍿 O filme começou na telona!');
-  } else if (wasScreen && !state.remotePeer.isScreenSharing && !state.isScreenSharing) {
-    showToast('📺 Transmissão encerrada.');
+// ============================================================================
+// CONEXÃO 1: callPc (VOZ + CÂMERA + DATACHANNEL COM PERFECT NEGOTIATION)
+// ============================================================================
+function closeCallPeerConnection() {
+  if (state.callIceDisconnectTimer) {
+    clearTimeout(state.callIceDisconnectTimer);
+    state.callIceDisconnectTimer = null;
   }
-  if (wasCam !== state.remotePeer.isCameraOn) {
-    applyRemoteMediaRender();
-  }
-}
-
-function closePeerConnection() {
-  if (state.iceDisconnectTimer) {
-    clearTimeout(state.iceDisconnectTimer);
-    state.iceDisconnectTimer = null;
-  }
-  if (state.iceFlushTimer) {
-    clearTimeout(state.iceFlushTimer);
-    state.iceFlushTimer = null;
+  if (state.callIceFlushTimer) {
+    clearTimeout(state.callIceFlushTimer);
+    state.callIceFlushTimer = null;
   }
   if (state.pingInterval) {
     clearInterval(state.pingInterval);
@@ -1000,55 +1362,220 @@ function closePeerConnection() {
     clearInterval(state.statsInterval);
     state.statsInterval = null;
   }
+  if (state.remoteCallUnsub) {
+    state.remoteCallUnsub();
+    state.remoteCallUnsub = null;
+  }
+  state.remoteCallPeerId = null;
+
   if (state.dataChannel) {
-    try {
-      state.dataChannel.close();
-    } catch {
-      // Ignore
-    }
+    try { state.dataChannel.close(); } catch {}
     state.dataChannel = null;
   }
-  if (state.pc) {
+  if (state.callPc) {
     try {
-      state.pc.ontrack = null;
-      state.pc.onicecandidate = null;
-      state.pc.oniceconnectionstatechange = null;
-      state.pc.ondatachannel = null;
-      state.pc.close();
-    } catch {
-      // Ignore
-    }
-    state.pc = null;
+      state.callPc.ontrack = null;
+      state.callPc.onicecandidate = null;
+      state.callPc.oniceconnectionstatechange = null;
+      state.callPc.onnegotiationneeded = null;
+      state.callPc.ondatachannel = null;
+      state.callPc.close();
+    } catch {}
+    state.callPc = null;
   }
 
-  state.transceivers = { mic: null, cam: null, screenVideo: null, screenAudio: null };
-  state.remoteTracks = { mic: null, cam: null, screenVideo: null, screenAudio: null };
-  state.currentOfferId = null;
-  state.pendingRemoteCandidates = [];
-  state.localIceCandidates = [];
-  state.addedRemoteCandidates.clear();
+  state.callSenders = { mic: null, cam: null };
+  state.remoteTracks.mic = null;
+  state.remoteTracks.cam = null;
+  state.callRemotePeerId = null;
+  state.callMakingOffer = false;
+  state.callIgnoreOffer = false;
+  state.callSettingRemoteAnswerPending = false;
+  state.callNeedsRenegotiation = false;
+  state.callLastHandledRemoteDescSeq = 0;
+  state.callIceEpoch = Date.now();
+  state.callRemoteIceEpoch = 0;
+  state.callLocalIceCandidates = [];
+  state.callPendingRemoteCandidates = [];
+  state.callAddedRemoteCandidates.clear();
+  state.callSignalingChain = Promise.resolve();
   state.lastRttMs = null;
   state.lastRouteType = '—';
 
   if (el.remoteMicAudio) el.remoteMicAudio.srcObject = null;
-  if (el.remoteScreenAudio) el.remoteScreenAudio.srcObject = null;
   if (el.remoteCamVideo) el.remoteCamVideo.srcObject = null;
-  if (!state.isScreenSharing && el.screenVideo) el.screenVideo.srcObject = null;
+  if (el.remoteAvatarPlaceholder) el.remoteAvatarPlaceholder.style.display = 'flex';
   updateDiagnosticsUI();
 }
 
-function createBasePeerConnection(offerId, isOfferer) {
-  closePeerConnection();
+function enqueueCallSignaling(taskFn) {
+  state.callSignalingChain = state.callSignalingChain
+    .then(() => taskFn())
+    .catch((err) => console.warn('Erro na fila de sinalização da chamada:', err));
+  return state.callSignalingChain;
+}
+
+async function publishCallOutbox(fields = {}) {
+  if (!state.inCall || !state.callRemotePeerId) return;
+  try {
+    await transport.setDoc(
+      callDocKey(state.user.id),
+      {
+        from: state.user.id,
+        to: state.callRemotePeerId,
+        iceEpoch: state.callIceEpoch,
+        updatedAt: Date.now(),
+        ...fields
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    if (err?.code === 'permission-denied') showAuthUnlockModal();
+    else console.warn('Erro ao enviar sinalização da chamada:', err);
+  }
+}
+
+function scheduleCallIceFlush(targetPc) {
+  if (state.callIceFlushTimer) clearTimeout(state.callIceFlushTimer);
+  state.callIceFlushTimer = setTimeout(() => {
+    if (!state.inCall || state.callPc !== targetPc) return;
+    publishCallOutbox({ iceCandidates: state.callLocalIceCandidates });
+  }, 90);
+}
+
+async function flushCallPendingRemoteCandidates() {
+  if (!state.callPc || !state.callPc.remoteDescription) return;
+  while (state.callPendingRemoteCandidates.length > 0) {
+    const c = state.callPendingRemoteCandidates.shift();
+    try {
+      await state.callPc.addIceCandidate(new RTCIceCandidate(c));
+    } catch {
+      // Ignore stale ICE
+    }
+  }
+}
+
+async function negotiateCall() {
+  const pc = state.callPc;
+  if (!pc || !state.inCall || !state.callRemotePeerId) return;
+  if (state.callMakingOffer || state.callSettingRemoteAnswerPending || pc.signalingState !== 'stable') {
+    state.callNeedsRenegotiation = true;
+    return;
+  }
+
+  state.callMakingOffer = true;
+  state.callNeedsRenegotiation = false;
+  try {
+    await pc.setLocalDescription();
+    state.callLocalDescSeq += 1;
+    await publishCallOutbox({
+      descSeq: state.callLocalDescSeq,
+      description: pc.localDescription.toJSON(),
+      iceCandidates: state.callLocalIceCandidates
+    });
+  } catch (err) {
+    console.warn('Erro em negotiateCall:', err);
+  } finally {
+    state.callMakingOffer = false;
+    if (state.callNeedsRenegotiation && state.callPc === pc && pc.signalingState === 'stable') {
+      queueMicrotask(() => negotiateCall());
+    }
+  }
+}
+
+function subscribeRemoteCallOutbox(remotePeerId, targetPc) {
+  if (state.remoteCallUnsub) {
+    state.remoteCallUnsub();
+    state.remoteCallUnsub = null;
+  }
+  state.remoteCallPeerId = remotePeerId;
+  const polite = state.user.id > remotePeerId;
+
+  state.remoteCallUnsub = transport.onSnapshot(
+    callDocKey(remotePeerId),
+    (snap) => {
+      if (!snap.exists() || state.callPc !== targetPc || !state.inCall) return;
+      const data = snap.data();
+      if (!data || data.from !== remotePeerId || data.to !== state.user.id) return;
+
+      // 1. ICE Candidates do parceiro
+      if (Array.isArray(data.iceCandidates)) {
+        if (data.iceEpoch && data.iceEpoch !== state.callRemoteIceEpoch) {
+          state.callRemoteIceEpoch = data.iceEpoch;
+          state.callAddedRemoteCandidates.clear();
+          state.callPendingRemoteCandidates = [];
+        }
+        for (const cand of data.iceCandidates) {
+          const key = `${cand.candidate}|${cand.sdpMid}|${cand.sdpMLineIndex}`;
+          if (state.callAddedRemoteCandidates.has(key)) continue;
+          state.callAddedRemoteCandidates.add(key);
+
+          if (targetPc.remoteDescription && !state.callIgnoreOffer) {
+            targetPc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          } else {
+            state.callPendingRemoteCandidates.push(cand);
+          }
+        }
+      }
+
+      // 2. Offer / Answer via Perfect Negotiation
+      if (data.description && Number(data.descSeq) > state.callLastHandledRemoteDescSeq) {
+        const incomingSeq = Number(data.descSeq);
+        const description = data.description;
+        enqueueCallSignaling(async () => {
+          if (state.callPc !== targetPc || !state.inCall) return;
+          if (incomingSeq <= state.callLastHandledRemoteDescSeq) return;
+          state.callLastHandledRemoteDescSeq = incomingSeq;
+
+          const readyForOffer =
+            !state.callMakingOffer &&
+            (targetPc.signalingState === 'stable' || state.callSettingRemoteAnswerPending);
+          const offerCollision = description.type === 'offer' && !readyForOffer;
+
+          state.callIgnoreOffer = !polite && offerCollision;
+          if (state.callIgnoreOffer) return;
+
+          try {
+            state.callSettingRemoteAnswerPending = description.type === 'answer';
+            await targetPc.setRemoteDescription(new RTCSessionDescription(description));
+            state.callSettingRemoteAnswerPending = false;
+            await flushCallPendingRemoteCandidates();
+
+            if (description.type === 'offer') {
+              await targetPc.setLocalDescription();
+              state.callLocalDescSeq += 1;
+              await publishCallOutbox({
+                descSeq: state.callLocalDescSeq,
+                description: targetPc.localDescription.toJSON(),
+                iceCandidates: state.callLocalIceCandidates
+              });
+            }
+          } catch (err) {
+            state.callSettingRemoteAnswerPending = false;
+            console.warn('Erro ao processar SDP remoto em callPc:', err);
+          } finally {
+            if (state.callNeedsRenegotiation && state.callPc === targetPc && targetPc.signalingState === 'stable') {
+              queueMicrotask(() => negotiateCall());
+            }
+          }
+        });
+      }
+    },
+    (err) => console.warn('Erro listener call outbox:', err)
+  );
+}
+
+async function startCallWithPartner(remotePeerId) {
+  closeCallPeerConnection();
+  if (!state.inCall || !remotePeerId) return;
+
   const pc = new RTCPeerConnection(RTC_CONFIG);
-  state.pc = pc;
-  state.currentOfferId = offerId;
+  state.callPc = pc;
+  state.callRemotePeerId = remotePeerId;
+  state.callIceEpoch = Date.now();
 
-  if (isOfferer) {
-    state.transceivers.mic = pc.addTransceiver('audio', { direction: 'sendrecv' });
-    state.transceivers.cam = pc.addTransceiver('video', { direction: 'sendrecv' });
-    state.transceivers.screenVideo = pc.addTransceiver('video', { direction: 'sendrecv' });
-    state.transceivers.screenAudio = pc.addTransceiver('audio', { direction: 'sendrecv' });
-
+  const polite = state.user.id > remotePeerId;
+  if (!polite) {
     const dc = pc.createDataChannel('cine-amor-ctrl', { ordered: true });
     setupDataChannel(dc);
   } else {
@@ -1059,26 +1586,32 @@ function createBasePeerConnection(offerId, isOfferer) {
     };
   }
 
+  // Anexa SOMENTE microfone e câmera ativa — nunca tracks de tela!
+  const micTrack = state.localMicStream?.getAudioTracks?.()[0];
+  if (micTrack && micTrack.readyState === 'live') {
+    state.callSenders.mic = pc.addTrack(micTrack, state.localMicStream);
+  }
+  const camTrack = state.isCameraOn ? state.localCamStream?.getVideoTracks?.()[0] : null;
+  if (camTrack && camTrack.readyState === 'live') {
+    state.callSenders.cam = pc.addTrack(camTrack, state.localCamStream);
+  }
+
   pc.ontrack = (event) => {
-    const transceivers = pc.getTransceivers();
-    let mid = event.transceiver?.mid;
-    if (!mid && event.transceiver) {
-      const idx = transceivers.indexOf(event.transceiver);
-      if (idx >= 0) mid = String(idx);
+    const track = event.track;
+    if (track.kind === 'audio') {
+      state.remoteTracks.mic = track;
+    } else if (track.kind === 'video') {
+      state.remoteTracks.cam = track;
     }
 
-    if (mid === '0') state.remoteTracks.mic = event.track;
-    else if (mid === '1') state.remoteTracks.cam = event.track;
-    else if (mid === '2') state.remoteTracks.screenVideo = event.track;
-    else if (mid === '3') state.remoteTracks.screenAudio = event.track;
-
-    event.track.onunmute = () => applyRemoteMediaRender();
-    event.track.onmute = () => applyRemoteMediaRender();
-    event.track.onended = () => {
-      if (mid === '0') state.remoteTracks.mic = null;
-      else if (mid === '1') state.remoteTracks.cam = null;
-      else if (mid === '2') state.remoteTracks.screenVideo = null;
-      else if (mid === '3') state.remoteTracks.screenAudio = null;
+    track.onunmute = () => applyRemoteMediaRender();
+    track.onmute = () => applyRemoteMediaRender();
+    track.onended = () => {
+      if (track.kind === 'audio' && state.remoteTracks.mic === track) {
+        state.remoteTracks.mic = null;
+      } else if (track.kind === 'video' && state.remoteTracks.cam === track) {
+        state.remoteTracks.cam = null;
+      }
       applyRemoteMediaRender();
     };
 
@@ -1086,17 +1619,22 @@ function createBasePeerConnection(offerId, isOfferer) {
   };
 
   pc.onicecandidate = (event) => {
-    if (!event.candidate || state.currentOfferId !== offerId) return;
-    state.localIceCandidates.push(event.candidate.toJSON());
-    scheduleIceCandidatesFlush(offerId);
+    if (!event.candidate || state.callPc !== pc) return;
+    state.callLocalIceCandidates.push(event.candidate.toJSON());
+    scheduleCallIceFlush(pc);
+  };
+
+  pc.onnegotiationneeded = () => {
+    if (state.callPc === pc) negotiateCall();
   };
 
   pc.oniceconnectionstatechange = () => {
+    if (state.callPc !== pc) return;
     const ice = pc.iceConnectionState;
     if (ice === 'connected' || ice === 'completed') {
-      if (state.iceDisconnectTimer) {
-        clearTimeout(state.iceDisconnectTimer);
-        state.iceDisconnectTimer = null;
+      if (state.callIceDisconnectTimer) {
+        clearTimeout(state.callIceDisconnectTimer);
+        state.callIceDisconnectTimer = null;
       }
       updateRtcStatusUI(
         state.lastRttMs ? `Conectado • ${state.lastRttMs}ms` : 'Conectado em P2P',
@@ -1106,64 +1644,332 @@ function createBasePeerConnection(offerId, isOfferer) {
     } else if (ice === 'checking' || ice === 'new') {
       updateRtcStatusUI('Conectando áudio/vídeo...', 'waiting');
     } else if (ice === 'disconnected') {
-      updateRtcStatusUI('Conexão instável, tentando recuperar...', 'waiting');
-      if (!state.iceDisconnectTimer) {
-        state.iceDisconnectTimer = setTimeout(() => {
-          if (state.inCall && state.remotePeerId && state.pc?.iceConnectionState === 'disconnected') {
-            attemptAutoReconnect();
+      updateRtcStatusUI('Conexão instável, recuperando...', 'waiting');
+      if (!state.callIceDisconnectTimer) {
+        state.callIceDisconnectTimer = setTimeout(() => {
+          if (state.inCall && state.remotePeerId && state.callPc === pc && pc.iceConnectionState === 'disconnected') {
+            startCallWithPartner(state.remotePeerId);
           }
-        }, 6000);
+        }, 6500);
       }
     } else if (ice === 'failed') {
-      updateRtcStatusUI('Falha P2P, reconectando via TURN...', 'failed');
-      attemptAutoReconnect();
+      updateRtcStatusUI('Reconectando chamada P2P...', 'failed');
+      setTimeout(() => {
+        if (state.inCall && state.remotePeerId === remotePeerId && state.callPc === pc && pc.iceConnectionState === 'failed') {
+          startCallWithPartner(remotePeerId);
+        }
+      }, 900);
     }
     updateDiagnosticsUI();
   };
 
+  subscribeRemoteCallOutbox(remotePeerId, pc);
   state.statsInterval = setInterval(refreshRtcStats, 4000);
-  return pc;
+
+  if (!polite && (micTrack || camTrack || state.dataChannel)) {
+    negotiateCall();
+  }
 }
 
-async function bindLocalTracksToTransceivers() {
-  if (!state.pc) return;
-  const mapEntries = [
-    ['mic', state.transceivers.mic],
-    ['cam', state.transceivers.cam],
-    ['screenVideo', state.transceivers.screenVideo],
-    ['screenAudio', state.transceivers.screenAudio]
-  ];
-  for (const [slot, transceiver] of mapEntries) {
-    if (!transceiver) continue;
+// ============================================================================
+// CONEXÃO 2: screenPc (TRANSMISSÃO DE TELA + ÁUDIO ESTÉREO DEDICADA)
+// ============================================================================
+function closeScreenPeerConnection() {
+  if (state.screenIceFlushTimer) {
+    clearTimeout(state.screenIceFlushTimer);
+    state.screenIceFlushTimer = null;
+  }
+  if (state.screenRxUnsub) {
+    state.screenRxUnsub();
+    state.screenRxUnsub = null;
+  }
+  if (state.screenPc) {
     try {
-      transceiver.direction = 'sendrecv';
-      const track = getCurrentTrackForSlot(slot);
-      await transceiver.sender.replaceTrack(track);
-      if (slot === 'screenVideo' && track) {
-        await applyScreenVideoQualityParams(transceiver.sender);
+      state.screenPc.ontrack = null;
+      state.screenPc.onicecandidate = null;
+      state.screenPc.oniceconnectionstatechange = null;
+      state.screenPc.close();
+    } catch {}
+    state.screenPc = null;
+  }
+
+  state.screenRole = null;
+  state.currentScreenId = null;
+  state.screenTargetViewerId = null;
+  state.screenVideoSender = null;
+  state.screenLocalCandidates = [];
+  state.screenAddedRemoteCandidates.clear();
+  state.screenPendingRemoteCandidates = [];
+  state.screenSignalingChain = Promise.resolve();
+  state.remoteTracks.screenVideo = null;
+  state.remoteTracks.screenAudio = null;
+
+  if (!state.isScreenSharing && el.screenVideo) el.screenVideo.srcObject = null;
+  if (el.remoteScreenAudio) el.remoteScreenAudio.srcObject = null;
+  updateDiagnosticsUI();
+}
+
+function enqueueScreenSignaling(taskFn) {
+  state.screenSignalingChain = state.screenSignalingChain
+    .then(() => taskFn())
+    .catch((err) => console.warn('Erro na sinalização da tela:', err));
+  return state.screenSignalingChain;
+}
+
+async function flushPendingScreenIceCandidates(targetPc) {
+  if (!targetPc || !targetPc.remoteDescription) return;
+  while (state.screenPendingRemoteCandidates.length > 0) {
+    const c = state.screenPendingRemoteCandidates.shift();
+    try {
+      await targetPc.addIceCandidate(new RTCIceCandidate(c));
+    } catch {
+      // Ignore stale candidate
+    }
+  }
+}
+
+function scheduleScreenIceFlush(role, screenId, broadcasterId, viewerId, targetPc) {
+  if (state.screenIceFlushTimer) clearTimeout(state.screenIceFlushTimer);
+  state.screenIceFlushTimer = setTimeout(async () => {
+    if (!state.inCall || state.screenPc !== targetPc || state.currentScreenId !== screenId) return;
+    try {
+      if (role === 'broadcaster') {
+        await transport.setDoc(
+          screenTxDocKey(),
+          {
+            active: true,
+            screenId,
+            broadcasterId,
+            viewerId,
+            candidates: state.screenLocalCandidates,
+            updatedAt: Date.now()
+          },
+          { merge: true }
+        );
+      } else {
+        await transport.setDoc(
+          screenRxDocKey(),
+          {
+            screenId,
+            broadcasterId,
+            viewerId,
+            candidates: state.screenLocalCandidates,
+            updatedAt: Date.now()
+          },
+          { merge: true }
+        );
       }
     } catch (err) {
-      console.warn(`Erro ao vincular slot ${slot}:`, err);
+      console.warn('Erro ao enviar ICE de tela:', err);
     }
-  }
+  }, 90);
 }
 
-async function flushPendingRemoteIceCandidates() {
-  if (!state.pc || !state.pc.remoteDescription) return;
-  while (state.pendingRemoteCandidates.length > 0) {
-    const c = state.pendingRemoteCandidates.shift();
-    try {
-      await state.pc.addIceCandidate(new RTCIceCandidate(c));
-    } catch {
-      // Ignore stale ICE candidates
-    }
+async function startScreenBroadcastToViewer(viewerId) {
+  if (!state.inCall || !state.isScreenSharing || !state.localScreenStream || !viewerId) return;
+
+  closeScreenPeerConnection();
+
+  const screenId = `scr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const pc = new RTCPeerConnection(RTC_CONFIG);
+  state.screenPc = pc;
+  state.screenRole = 'broadcaster';
+  state.currentScreenId = screenId;
+  state.screenTargetViewerId = viewerId;
+
+  const vidTrack = state.localScreenStream.getVideoTracks()[0] || null;
+  const audTrack = state.localScreenStream.getAudioTracks()[0] || null;
+
+  if (vidTrack) {
+    state.screenVideoSender = pc.addTrack(vidTrack, state.localScreenStream);
   }
+  if (audTrack) {
+    pc.addTrack(audTrack, state.localScreenStream);
+  }
+
+  pc.onicecandidate = (event) => {
+    if (!event.candidate || state.screenPc !== pc || state.currentScreenId !== screenId) return;
+    state.screenLocalCandidates.push(event.candidate.toJSON());
+    scheduleScreenIceFlush('broadcaster', screenId, state.user.id, viewerId, pc);
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    if (state.screenPc !== pc) return;
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      if (state.screenVideoSender) applyScreenVideoQualityParams(state.screenVideoSender);
+    }
+    updateDiagnosticsUI();
+  };
+
+  // Escuta resposta do espectador em screenRxDocKey
+  state.screenRxUnsub = transport.onSnapshot(screenRxDocKey(), (snap) => {
+    if (!snap.exists() || state.screenPc !== pc || state.currentScreenId !== screenId) return;
+    const rx = snap.data();
+    if (!rx || rx.screenId !== screenId || rx.broadcasterId !== state.user.id || rx.viewerId !== viewerId) {
+      return;
+    }
+
+    enqueueScreenSignaling(async () => {
+      if (state.screenPc !== pc || state.currentScreenId !== screenId) return;
+
+      if (rx.answer && pc.signalingState === 'have-local-offer') {
+        await pc.setRemoteDescription(new RTCSessionDescription(rx.answer));
+        await flushPendingScreenIceCandidates(pc);
+        if (state.screenVideoSender) {
+          await applyScreenVideoQualityParams(state.screenVideoSender);
+        }
+      }
+
+      if (Array.isArray(rx.candidates)) {
+        for (const cand of rx.candidates) {
+          const key = `${cand.candidate}|${cand.sdpMid}|${cand.sdpMLineIndex}`;
+          if (state.screenAddedRemoteCandidates.has(key)) continue;
+          state.screenAddedRemoteCandidates.add(key);
+
+          if (pc.remoteDescription) {
+            pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          } else {
+            state.screenPendingRemoteCandidates.push(cand);
+          }
+        }
+      }
+    });
+  });
+
+  const offer = await pc.createOffer();
+  const sdp = optimizeScreenSdpForStereo(offer.sdp);
+  await pc.setLocalDescription({ type: 'offer', sdp });
+
+  await transport.setDoc(screenTxDocKey(), {
+    active: true,
+    screenId,
+    broadcasterId: state.user.id,
+    viewerId,
+    hasAudio: Boolean(audTrack),
+    quality: state.screenQuality,
+    offer: { type: 'offer', sdp },
+    candidates: state.screenLocalCandidates,
+    updatedAt: Date.now()
+  });
+
+  updateDiagnosticsUI();
 }
 
+function handleScreenTxSnapshot(snap) {
+  if (!state.inCall) return;
+  const tx = snap.exists() ? snap.data() : null;
+
+  // Se eu sou o transmissor ativo desse documento, ignoro no handler de espectador
+  if (state.screenRole === 'broadcaster' && tx?.broadcasterId === state.user.id) {
+    return;
+  }
+
+  if (!tx || !tx.active || tx.broadcasterId !== state.remotePeerId) {
+    if (state.screenRole === 'viewer') {
+      closeScreenPeerConnection();
+      applyRemoteMediaRender();
+    }
+    return;
+  }
+
+  if (tx.viewerId !== state.user.id || !tx.offer) return;
+
+  // Se eu também estava compartilhando tela localmente, cedo o palco sem apagar o doc do parceiro
+  if (state.isScreenSharing) {
+    stopScreenShare(false);
+  }
+
+  enqueueScreenSignaling(async () => {
+    if (!state.inCall || tx.broadcasterId !== state.remotePeerId || !tx.active) return;
+
+    if (tx.screenId !== state.currentScreenId || state.screenRole !== 'viewer' || !state.screenPc) {
+      closeScreenPeerConnection();
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      state.screenPc = pc;
+      state.screenRole = 'viewer';
+      state.currentScreenId = tx.screenId;
+
+      pc.ontrack = (event) => {
+        if (state.screenPc !== pc) return;
+        const track = event.track;
+        if (track.kind === 'video') {
+          state.remoteTracks.screenVideo = track;
+        } else if (track.kind === 'audio') {
+          state.remoteTracks.screenAudio = track;
+        }
+        track.onunmute = () => applyRemoteMediaRender();
+        track.onmute = () => applyRemoteMediaRender();
+        track.onended = () => {
+          if (track.kind === 'video' && state.remoteTracks.screenVideo === track) {
+            state.remoteTracks.screenVideo = null;
+          } else if (track.kind === 'audio' && state.remoteTracks.screenAudio === track) {
+            state.remoteTracks.screenAudio = null;
+          }
+          applyRemoteMediaRender();
+        };
+        applyRemoteMediaRender();
+      };
+
+      pc.onicecandidate = (event) => {
+        if (!event.candidate || state.screenPc !== pc || state.currentScreenId !== tx.screenId) return;
+        state.screenLocalCandidates.push(event.candidate.toJSON());
+        scheduleScreenIceFlush('viewer', tx.screenId, tx.broadcasterId, state.user.id, pc);
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (state.screenPc !== pc) return;
+        updateDiagnosticsUI();
+      };
+
+      await pc.setRemoteDescription(new RTCSessionDescription(tx.offer));
+      const answer = await pc.createAnswer();
+      const ansSdp = optimizeScreenSdpForStereo(answer.sdp);
+      await pc.setLocalDescription({ type: 'answer', sdp: ansSdp });
+
+      await transport.setDoc(screenRxDocKey(), {
+        screenId: tx.screenId,
+        broadcasterId: tx.broadcasterId,
+        viewerId: state.user.id,
+        answer: { type: 'answer', sdp: ansSdp },
+        candidates: state.screenLocalCandidates,
+        updatedAt: Date.now()
+      });
+    }
+
+    const activePc = state.screenPc;
+    if (activePc && Array.isArray(tx.candidates)) {
+      for (const cand of tx.candidates) {
+        const key = `${cand.candidate}|${cand.sdpMid}|${cand.sdpMLineIndex}`;
+        if (state.screenAddedRemoteCandidates.has(key)) continue;
+        state.screenAddedRemoteCandidates.add(key);
+
+        if (activePc.remoteDescription) {
+          activePc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        } else {
+          state.screenPendingRemoteCandidates.push(cand);
+        }
+      }
+    }
+  });
+}
+
+function subscribeScreenSignaling() {
+  if (state.screenTxUnsub) {
+    state.screenTxUnsub();
+    state.screenTxUnsub = null;
+  }
+  state.screenTxUnsub = transport.onSnapshot(screenTxDocKey(), handleScreenTxSnapshot, (err) => {
+    console.warn('Erro listener screen tx:', err);
+  });
+}
+
+// ============================================================================
+// DIAGNÓSTICO EM TEMPO REAL
+// ============================================================================
 async function refreshRtcStats() {
-  if (!state.pc) return;
+  if (!state.callPc) return;
   try {
-    const stats = await state.pc.getStats();
+    const stats = await state.callPc.getStats();
     let activePair = null;
     stats.forEach((report) => {
       if (report.type === 'candidate-pair' && report.nominated && report.state === 'succeeded') {
@@ -1188,40 +1994,37 @@ async function refreshRtcStats() {
 
 function updateDiagnosticsUI() {
   if (el.diagFirebase) el.diagFirebase.textContent = state.firebaseReady ? 'Ativa' : 'Offline';
-  if (el.diagIce) el.diagIce.textContent = state.pc ? state.pc.iceConnectionState : 'Desconectado';
+  if (el.diagIce) el.diagIce.textContent = state.callPc ? state.callPc.iceConnectionState : 'Desconectado';
   if (el.diagRtt) el.diagRtt.textContent = state.lastRttMs ? `${state.lastRttMs} ms` : '—';
   if (el.diagRoute) el.diagRoute.textContent = state.lastRouteType;
   if (el.diagSlot0) el.diagSlot0.textContent = state.remoteTracks.mic ? 'Recebendo áudio' : 'Inativo';
   if (el.diagSlot1) {
-    el.diagSlot1.textContent = state.remotePeer?.isCameraOn && state.remoteTracks.cam ? 'Vídeo ativo' : 'Desligada';
+    el.diagSlot1.textContent =
+      state.remotePeer?.isCameraOn && state.remoteTracks.cam ? 'Vídeo ativo' : 'Desligada';
   }
   if (el.diagSlot2) {
-    el.diagSlot2.textContent = state.remotePeer?.isScreenSharing && state.remoteTracks.screenVideo ? 'Transmitindo' : 'Standby';
+    const screenIce = state.screenPc ? state.screenPc.iceConnectionState : '';
+    el.diagSlot2.textContent =
+      (state.isScreenSharing || (state.screenRole === 'viewer' && state.remoteTracks.screenVideo))
+        ? `Transmitindo (${screenIce || 'ativo'})`
+        : 'Standby';
   }
   if (el.diagSlot3) {
-    el.diagSlot3.textContent =
-      state.remotePeer?.isScreenSharing && state.remotePeer?.hasScreenAudio && state.remoteTracks.screenAudio
-        ? 'Áudio estéreo OK'
-        : 'Sem áudio';
+    const hasScreenAudioLive =
+      (state.isScreenSharing && state.hasScreenAudio) ||
+      (state.screenRole === 'viewer' && state.remoteTracks.screenAudio);
+    el.diagSlot3.textContent = hasScreenAudioLive ? 'Áudio estéreo OK' : 'Sem áudio';
   }
 }
 
 // ============================================================================
-// SINALIZAÇÃO VIA FIREBASE FIRESTORE (fudidoflix_data)
+// PRESENÇA DA SALA (ISOLADA DO SDP — ZERO CORRIDAS DE HEARTBEAT)
 // ============================================================================
-function getRoomDocRef() {
-  return doc(db, DATA_COLLECTION, `cine_amor_v2_${FIXED_ROOM_SLUG}`);
-}
-
-function getIceDocRef(peerId) {
-  return doc(db, DATA_COLLECTION, `cine_amor_ice_${FIXED_ROOM_SLUG}_${peerId}`);
-}
-
 async function writeMyPresence(customPayload = null) {
   if (!state.inCall) return;
   try {
-    await setDoc(
-      getRoomDocRef(),
+    await transport.setDoc(
+      presenceDocKey(),
       {
         peers: { [state.user.id]: customPayload || buildMyPresencePayload() },
         updatedAt: Date.now()
@@ -1237,167 +2040,14 @@ async function writeMyPresence(customPayload = null) {
   }
 }
 
-function scheduleIceCandidatesFlush(offerId) {
-  if (state.iceFlushTimer) clearTimeout(state.iceFlushTimer);
-  state.iceFlushTimer = setTimeout(async () => {
-    if (!state.inCall || state.currentOfferId !== offerId) return;
-    try {
-      await setDoc(getIceDocRef(state.user.id), {
-        offerId,
-        candidates: state.localIceCandidates,
-        updatedAt: Date.now()
-      });
-    } catch (err) {
-      console.warn('Erro ao enviar ICE candidates:', err);
-    }
-  }, 150);
-}
-
-function subscribeRemoteIce(remotePeerId) {
-  if (state.remoteIcePeerId === remotePeerId && state.remoteIceUnsub) return;
-  if (state.remoteIceUnsub) {
-    state.remoteIceUnsub();
-    state.remoteIceUnsub = null;
-  }
-  state.remoteIcePeerId = remotePeerId;
-  state.appliedRemoteIceOfferId = null;
-  state.addedRemoteCandidates.clear();
-
-  state.remoteIceUnsub = onSnapshot(
-    getIceDocRef(remotePeerId),
-    async (snap) => {
-      if (!snap.exists() || !state.pc) return;
-      const data = snap.data();
-      if (!data || data.offerId !== state.currentOfferId || !Array.isArray(data.candidates)) return;
-
-      if (state.appliedRemoteIceOfferId !== data.offerId) {
-        state.appliedRemoteIceOfferId = data.offerId;
-        state.addedRemoteCandidates.clear();
-      }
-
-      for (const cand of data.candidates) {
-        const key = `${cand.candidate}|${cand.sdpMid}|${cand.sdpMLineIndex}`;
-        if (state.addedRemoteCandidates.has(key)) continue;
-        state.addedRemoteCandidates.add(key);
-
-        if (state.pc.remoteDescription) {
-          try {
-            await state.pc.addIceCandidate(new RTCIceCandidate(cand));
-          } catch {
-            // Ignore duplicate/late candidates
-          }
-        } else {
-          state.pendingRemoteCandidates.push(cand);
-        }
-      }
-    },
-    (err) => console.warn('ICE listener:', err)
-  );
-}
-
-function enqueueSignaling(taskFn) {
-  state.signalingChain = state.signalingChain
-    .then(() => taskFn())
-    .catch((err) => console.warn('Erro na fila de sinalização:', err));
-}
-
-async function initiateOffer(remotePeerId) {
-  const offerId = `${state.user.id}_${Date.now().toString(36)}`;
-  state.answeredOfferId = null;
-
-  const pc = createBasePeerConnection(offerId, true);
-  subscribeRemoteIce(remotePeerId);
-  await bindLocalTracksToTransceivers();
-
-  const offer = await pc.createOffer();
-  const optimizedSdp = optimizeSdpForCinema(offer.sdp);
-  await pc.setLocalDescription({ type: 'offer', sdp: optimizedSdp });
-
-  try {
-    await setDoc(getIceDocRef(state.user.id), { offerId, candidates: [], updatedAt: Date.now() });
-  } catch {
-    // Ignore ICE reset error
-  }
-
-  await setDoc(
-    getRoomDocRef(),
-    {
-      session: {
-        offererId: state.user.id,
-        answererId: remotePeerId,
-        offerId,
-        offer: { type: 'offer', sdp: optimizedSdp },
-        answer: null,
-        updatedAt: Date.now()
-      }
-    },
-    { merge: true }
-  );
-}
-
-async function acceptOffer(session, remotePeerId) {
-  const offerId = session.offerId;
-  state.answeredOfferId = offerId;
-
-  const pc = createBasePeerConnection(offerId, false);
-  subscribeRemoteIce(remotePeerId);
-
-  await pc.setRemoteDescription(new RTCSessionDescription(session.offer));
-
-  // Map transceivers criada pelo Offerer pelos respectivos mids
-  const transceivers = pc.getTransceivers();
-  state.transceivers.mic = transceivers.find((t) => t.mid === '0') || transceivers[0] || null;
-  state.transceivers.cam = transceivers.find((t) => t.mid === '1') || transceivers[1] || null;
-  state.transceivers.screenVideo = transceivers.find((t) => t.mid === '2') || transceivers[2] || null;
-  state.transceivers.screenAudio = transceivers.find((t) => t.mid === '3') || transceivers[3] || null;
-
-  await bindLocalTracksToTransceivers();
-
-  const answer = await pc.createAnswer();
-  const optimizedSdp = optimizeSdpForCinema(answer.sdp);
-  await pc.setLocalDescription({ type: 'answer', sdp: optimizedSdp });
-
-  try {
-    await setDoc(getIceDocRef(state.user.id), { offerId, candidates: [], updatedAt: Date.now() });
-  } catch {
-    // Ignore
-  }
-
-  await setDoc(
-    getRoomDocRef(),
-    {
-      session: {
-        offererId: session.offererId,
-        answererId: state.user.id,
-        offerId,
-        offer: session.offer,
-        answer: { type: 'answer', sdp: optimizedSdp },
-        updatedAt: Date.now()
-      }
-    },
-    { merge: true }
-  );
-
-  await flushPendingRemoteIceCandidates();
-}
-
-function attemptAutoReconnect() {
-  if (!state.inCall || !state.remotePeerId) return;
-  if (state.user.id < state.remotePeerId) {
-    enqueueSignaling(() => initiateOffer(state.remotePeerId));
-  } else {
-    updateRtcStatusUI('Aguardando reconexão do parceiro...', 'waiting');
-  }
-}
-
 function subscribeRoom() {
-  if (state.roomUnsub) {
-    state.roomUnsub();
-    state.roomUnsub = null;
+  if (state.presenceUnsub) {
+    state.presenceUnsub();
+    state.presenceUnsub = null;
   }
 
-  state.roomUnsub = onSnapshot(
-    getRoomDocRef(),
+  state.presenceUnsub = transport.onSnapshot(
+    presenceDocKey(),
     (snapshot) => {
       state.firebaseReady = true;
       if (el.signalingDot) el.signalingDot.className = 'status-dot connected';
@@ -1407,7 +2057,6 @@ function subscribeRoom() {
       const activePeers = getActivePeersFromSnapshot(data.peers);
       state.lobbyPeers = activePeers;
 
-      // Encontra parceiro ativo mais recente (se um parceiro recarregar a página, prioriza o novo peer)
       const otherIds = Object.keys(activePeers)
         .filter((pid) => pid !== state.user.id)
         .sort((a, b) => (activePeers[b].lastSeen || 0) - (activePeers[a].lastSeen || 0));
@@ -1422,85 +2071,50 @@ function subscribeRoom() {
         return;
       }
 
-      // Estou na call: verifica saída/entrada ou troca de peer do parceiro
       const previousPartnerId = state.remotePeerId;
       state.remotePeerId = partnerId;
       state.remotePeer = partner;
 
       if (partnerId && partnerId !== previousPartnerId) {
-        if (previousPartnerId) {
-          closePeerConnection();
-        }
         playSfx('join');
         showToast(`💜 ${partner?.name || 'Seu amor'} entrou na sala!`);
+        state.remoteReconnectNonce = partner?.reconnectNonce || 0;
+        startCallWithPartner(partnerId);
+
+        if (state.isScreenSharing && state.localScreenStream) {
+          startScreenBroadcastToViewer(partnerId);
+        }
         if (state.isVirtualBrowserActive && state.virtualBrowserEmbedUrl) {
           setTimeout(
             () => sendControlMessage('vb_sync', { active: true, embedUrl: state.virtualBrowserEmbedUrl }),
-            600
+            700
           );
         }
       } else if (!partnerId && previousPartnerId) {
         playSfx('leave');
         showToast('👋 Parceiro saiu da sessão.');
-        closePeerConnection();
+        closeCallPeerConnection();
+        if (state.screenRole === 'viewer') closeScreenPeerConnection();
         if (state.pinnedUser === 'remote') togglePinSwap('remote');
         updateRtcStatusUI('Aguardando parceiro...', 'waiting');
+        applyRemoteMediaRender();
+      } else if (
+        partnerId &&
+        (!state.callPc ||
+          (partner?.reconnectNonce && partner.reconnectNonce !== state.remoteReconnectNonce))
+      ) {
+        state.remoteReconnectNonce = partner?.reconnectNonce || 0;
+        startCallWithPartner(partnerId);
+        if (state.isScreenSharing && state.localScreenStream) {
+          startScreenBroadcastToViewer(partnerId);
+        }
       }
 
       updateProfileVisuals();
-
-      if (!partnerId) return;
-
-      // Sincroniza estados visuais caso DataChannel ainda não tenha aberto
-      if (!state.dataChannel || state.dataChannel.readyState !== 'open') {
-        applyRemoteMediaRender();
-      }
-
-      // Lógica determinística Offerer vs Answerer
-      const isOfferer = state.user.id < partnerId;
-      const session = data.session;
-
-      enqueueSignaling(async () => {
-        if (!state.inCall || state.remotePeerId !== partnerId) return;
-
-        if (isOfferer) {
-          const validSessionForPair =
-            session &&
-            session.offererId === state.user.id &&
-            session.answererId === partnerId &&
-            session.offerId === state.currentOfferId;
-
-          if (!state.pc || !validSessionForPair) {
-            await initiateOffer(partnerId);
-            return;
-          }
-
-          if (
-            session.answer &&
-            state.pc.signalingState === 'have-local-offer' &&
-            state.answeredOfferId !== session.offerId
-          ) {
-            state.answeredOfferId = session.offerId;
-            await state.pc.setRemoteDescription(new RTCSessionDescription(session.answer));
-            await flushPendingRemoteIceCandidates();
-          }
-        } else {
-          if (
-            session &&
-            session.offererId === partnerId &&
-            session.answererId === state.user.id &&
-            session.offer &&
-            !session.answer &&
-            session.offerId !== state.handledOfferId
-          ) {
-            state.handledOfferId = session.offerId;
-            await acceptOffer(session, partnerId);
-          }
-        }
-      });
+      applyRemoteMediaRender();
     },
     (err) => {
-      console.warn('Firestore room error:', err);
+      console.warn('Erro presença Firestore:', err);
       state.firebaseReady = false;
       if (el.signalingDot) el.signalingDot.className = 'status-dot error';
       if (err?.code === 'permission-denied') {
@@ -1512,7 +2126,7 @@ function subscribeRoom() {
 }
 
 // ============================================================================
-// DISPOSITIVOS & MICROFONE / CÂMERA / TELA
+// DISPOSITIVOS, MICROFONE, CÂMERA E TELA (COM FALLBACKS AUTOMÁTICOS)
 // ============================================================================
 async function populateDeviceSelects() {
   if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -1550,15 +2164,94 @@ async function populateDeviceSelects() {
 }
 
 async function acquireMicrophoneStream() {
-  const audioConstraints = {
+  if (IS_LOOPBACK_TEST) return createSyntheticMicStream();
+
+  const primary = {
     echoCancellation: true,
     noiseSuppression: true,
-    autoGainControl: true
+    autoGainControl: true,
+    ...(state.selectedMicId ? { deviceId: { ideal: state.selectedMicId } } : {})
   };
-  if (state.selectedMicId) {
-    audioConstraints.deviceId = { ideal: state.selectedMicId };
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: primary, video: false });
+  } catch (err) {
+    if (err?.name === 'OverconstrainedError' || err?.name === 'NotFoundError') {
+      return navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    }
+    throw err;
   }
-  return navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+}
+
+async function acquireCameraStream() {
+  if (IS_LOOPBACK_TEST) return createSyntheticCameraStream();
+
+  const primaryVideo = {
+    width: { ideal: 1280 },
+    height: { ideal: 720 },
+    ...(state.selectedCamId ? { deviceId: { ideal: state.selectedCamId } } : { facingMode: 'user' })
+  };
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({ video: primaryVideo, audio: false });
+  } catch (err) {
+    if (err?.name === 'OverconstrainedError' || err?.name === 'NotFoundError') {
+      // Fallback caso deviceId salvo ou 720p tenha falhado no hardware
+      state.selectedCamId = '';
+      if (!IS_LOOPBACK_TEST) localStorage.removeItem('cinema_cam_id');
+      return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+    throw err;
+  }
+}
+
+async function acquireScreenStream() {
+  if (IS_LOOPBACK_TEST) return createSyntheticScreenStream();
+
+  const isHd = state.screenQuality === 'hd';
+  const attempts = [
+    {
+      video: {
+        cursor: 'always',
+        frameRate: { ideal: isHd ? 60 : 30 },
+        width: { ideal: isHd ? 1920 : 1280 },
+        height: { ideal: isHd ? 1080 : 720 }
+      },
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        restrictOwnAudio: true
+      },
+      selfBrowserSurface: 'exclude',
+      surfaceSwitching: 'include',
+      systemAudio: 'include',
+      windowAudio: 'window'
+    },
+    {
+      video: true,
+      audio: { restrictOwnAudio: true },
+      systemAudio: 'include'
+    },
+    { video: true, audio: true },
+    { video: true, audio: false }
+  ];
+
+  let lastErr = null;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getDisplayMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      // Se usuário cancelou na janela do navegador, não reabrir o seletor em loop!
+      if (err?.name === 'AbortError' || err?.name === 'NotAllowedError') {
+        throw err;
+      }
+      if (err?.name !== 'OverconstrainedError' && err?.name !== 'TypeError' && err?.name !== 'NotSupportedError') {
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
 }
 
 async function togglePrecheckMic() {
@@ -1573,8 +2266,8 @@ async function togglePrecheckMic() {
     el.precheckMicLabel.textContent = 'Microfone OK';
     state.micAnalyserStop = attachVuMeter(state.precheckStream, el.precheckVuFill);
     populateDeviceSelects();
-  } catch {
-    showToast('⚠️ Microfone bloqueado ou indisponível.');
+  } catch (err) {
+    showToast(`⚠️ Microfone indisponível (${err?.name || 'bloqueado'}).`);
   }
 }
 
@@ -1584,6 +2277,7 @@ function stopPrecheckMic() {
     state.micAnalyserStop = null;
   }
   if (state.precheckStream) {
+    stopSyntheticHelper(state.precheckStream);
     state.precheckStream.getTracks().forEach((t) => t.stop());
     state.precheckStream = null;
   }
@@ -1592,10 +2286,12 @@ function stopPrecheckMic() {
   if (el.precheckMicLabel) el.precheckMicLabel.textContent = 'Testar Microfone';
 }
 
+// ============================================================================
+// ENTRAR E SAIR DA SESSÃO
+// ============================================================================
 async function enterCall() {
   if (state.inCall) return;
 
-  // Bloqueia entrada se sala já tiver 2 pessoas ativas diferentes
   const others = Object.keys(state.lobbyPeers).filter((pid) => pid !== state.user.id);
   if (others.length >= 2) {
     showToast('🚫 Sala lotada! Máximo 2 participantes VIP por sala.');
@@ -1606,7 +2302,6 @@ async function enterCall() {
   getAudioCtx();
 
   try {
-    // Reaproveita stream do pré-teste ou captura microfone novo
     if (state.precheckStream) {
       if (state.micAnalyserStop) {
         state.micAnalyserStop();
@@ -1655,7 +2350,13 @@ async function enterCall() {
       'waiting'
     );
 
+    subscribeScreenSignaling();
     await writeMyPresence();
+
+    if (state.remotePeerId) {
+      startCallWithPartner(state.remotePeerId);
+    }
+
     if (state.heartbeatInterval) clearInterval(state.heartbeatInterval);
     state.heartbeatInterval = setInterval(() => writeMyPresence(), HEARTBEAT_MS);
   } catch (err) {
@@ -1695,8 +2396,13 @@ async function leaveCall() {
     state.voiceBoostGain = null;
   }
 
+  const wasBroadcaster = state.isScreenSharing || state.screenRole === 'broadcaster';
+
   [state.localMicStream, state.localCamStream, state.localScreenStream].forEach((s) => {
-    if (s) s.getTracks().forEach((t) => t.stop());
+    if (s) {
+      stopSyntheticHelper(s);
+      s.getTracks().forEach((t) => t.stop());
+    }
   });
   state.localMicStream = null;
   state.localCamStream = null;
@@ -1706,12 +2412,13 @@ async function leaveCall() {
     unmountVirtualBrowser(false);
   }
 
-  closePeerConnection();
-  if (state.remoteIceUnsub) {
-    state.remoteIceUnsub();
-    state.remoteIceUnsub = null;
+  if (state.screenTxUnsub) {
+    state.screenTxUnsub();
+    state.screenTxUnsub = null;
   }
-  state.remoteIcePeerId = null;
+
+  closeScreenPeerConnection();
+  closeCallPeerConnection();
 
   if (state.pinnedUser) {
     restoreStageLayout();
@@ -1724,12 +2431,19 @@ async function leaveCall() {
   state.isDeafened = false;
 
   try {
-    await updateDoc(getRoomDocRef(), {
-      [`peers.${state.user.id}`]: deleteField()
+    await transport.updateDoc(presenceDocKey(), {
+      [`peers.${state.user.id}`]: transport.deleteFieldSentinel()
     });
-    await deleteDoc(getIceDocRef(state.user.id)).catch(() => {});
+    await transport.deleteDoc(callDocKey(state.user.id)).catch(() => {});
+    if (wasBroadcaster) {
+      await transport.setDoc(
+        screenTxDocKey(),
+        { active: false, broadcasterId: state.user.id, updatedAt: Date.now() },
+        { merge: true }
+      ).catch(() => {});
+    }
   } catch {
-    // Ignore cleanup errors on offline exit
+    // Ignore cleanup errors on exit
   }
 
   el.localVideo.srcObject = null;
@@ -1748,7 +2462,7 @@ async function leaveCall() {
 }
 
 // ============================================================================
-// CONTROLES INSTANTÂNEOS SEM RENEGOCIAÇÃO (replaceTrack)
+// CONTROLES DE MÍDIA EM CHAMADA (MIC, CÂMERA E TELA INDEPENDENTES)
 // ============================================================================
 async function toggleMute() {
   if (!state.inCall) return;
@@ -1757,8 +2471,12 @@ async function toggleMute() {
     try {
       state.localMicStream = await acquireMicrophoneStream();
       const micTrack = state.localMicStream.getAudioTracks()[0];
-      if (state.transceivers.mic && micTrack) {
-        await state.transceivers.mic.sender.replaceTrack(micTrack);
+      if (state.callPc && micTrack) {
+        if (state.callSenders.mic) {
+          await state.callSenders.mic.replaceTrack(micTrack);
+        } else {
+          state.callSenders.mic = state.callPc.addTrack(micTrack, state.localMicStream);
+        }
       }
       state.micAnalyserStop = attachVuMeter(state.localMicStream, el.activeMicVuFill, (speaking) => {
         state.isSpeaking = speaking;
@@ -1766,8 +2484,8 @@ async function toggleMute() {
         sendControlMessage('speaking', { speaking });
       });
       state.isMuted = false;
-    } catch {
-      showToast('⚠️ Microfone bloqueado ou não encontrado.');
+    } catch (err) {
+      showToast(`⚠️ Microfone indisponível (${err?.name || 'erro'}).`);
       return;
     }
   } else {
@@ -1800,10 +2518,16 @@ async function toggleCamera() {
   if (!state.inCall) return;
 
   if (state.isCameraOn) {
-    if (state.transceivers.cam) {
-      await state.transceivers.cam.sender.replaceTrack(null).catch(() => {});
+    if (state.callPc && state.callSenders.cam) {
+      try {
+        state.callPc.removeTrack(state.callSenders.cam);
+      } catch {
+        // Ignore if already removed
+      }
+      state.callSenders.cam = null;
     }
     if (state.localCamStream) {
+      stopSyntheticHelper(state.localCamStream);
       state.localCamStream.getTracks().forEach((t) => t.stop());
       state.localCamStream = null;
     }
@@ -1814,31 +2538,50 @@ async function toggleCamera() {
     playSfx('screen_off');
   } else {
     try {
-      const constraints = {
-        video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          ...(state.selectedCamId ? { deviceId: { ideal: state.selectedCamId } } : { facingMode: 'user' })
-        }
-      };
-      state.localCamStream = await navigator.mediaDevices.getUserMedia(constraints);
-      const camTrack = state.localCamStream.getVideoTracks()[0];
-      if (state.transceivers.cam && camTrack) {
-        await state.transceivers.cam.sender.replaceTrack(camTrack);
+      const camStream = await acquireCameraStream();
+      const camTrack = camStream.getVideoTracks()[0];
+      if (!camTrack) throw new Error('Nenhum track de vídeo obtido da câmera.');
+
+      if (state.localCamStream) {
+        stopSyntheticHelper(state.localCamStream);
+        state.localCamStream.getTracks().forEach((t) => t.stop());
       }
-      el.localVideo.srcObject = state.localCamStream;
-      el.localVideo.play().catch(() => {});
+      state.localCamStream = camStream;
+      state.isCameraOn = true;
+
+      attachStreamToVideo(el.localVideo, camStream);
       el.localAvatarPlaceholder.style.display = 'none';
       el.toggleCameraBtn.classList.add('active');
-      state.isCameraOn = true;
       playSfx('screen_on');
-    } catch {
-      showToast('⚠️ Não foi possível ligar a câmera.');
+
+      if (state.callPc) {
+        if (state.callSenders.cam && state.callSenders.cam.track) {
+          await state.callSenders.cam.replaceTrack(camTrack);
+        } else {
+          state.callSenders.cam = state.callPc.addTrack(camTrack, camStream);
+        }
+      }
+
+      camTrack.onended = () => {
+        if (state.isCameraOn && state.localCamStream === camStream) {
+          toggleCamera();
+        }
+      };
+
+      populateDeviceSelects();
+    } catch (err) {
+      const msgMap = {
+        NotAllowedError: 'Permissão de câmera negada no navegador.',
+        NotFoundError: 'Nenhuma câmera conectada neste dispositivo.',
+        NotReadableError: 'Câmera ocupada por outro aplicativo (Zoom/OBS/Discord).'
+      };
+      showToast(`⚠️ ${msgMap[err?.name] || `Erro na câmera: ${err?.message || err?.name}`}`);
       return;
     }
   }
 
   syncStateToPartner();
+  updateDiagnosticsUI();
 }
 
 async function startScreenShare() {
@@ -1849,81 +2592,64 @@ async function startScreenShare() {
   }
 
   try {
-    const isHd = state.screenQuality === 'hd';
-    const newStream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        cursor: 'always',
-        frameRate: { ideal: isHd ? 60 : 30 },
-        width: { max: isHd ? 1920 : 1280 },
-        height: { max: isHd ? 1080 : 720 }
-      },
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false
-      },
-      selfBrowserSurface: 'exclude',
-      surfaceSwitching: 'include',
-      systemAudio: 'include'
-    });
+    const newStream = await acquireScreenStream();
+    const vidTrack = newStream.getVideoTracks()[0] || null;
+    const audTrack = newStream.getAudioTracks()[0] || null;
+    if (!vidTrack) throw new Error('Track de vídeo da tela não disponível.');
 
-    // Substitui stream anterior se estiver trocando fonte com som
+    if ('contentHint' in vidTrack) vidTrack.contentHint = 'motion';
+    if (audTrack && 'contentHint' in audTrack) audTrack.contentHint = 'music';
+
     if (state.localScreenStream) {
+      stopSyntheticHelper(state.localScreenStream);
       state.localScreenStream.getTracks().forEach((t) => t.stop());
     }
 
     state.localScreenStream = newStream;
-    const vidTrack = newStream.getVideoTracks()[0] || null;
-    const audTrack = newStream.getAudioTracks()[0] || null;
-
-    if (vidTrack && 'contentHint' in vidTrack) vidTrack.contentHint = 'motion';
-    if (audTrack && 'contentHint' in audTrack) audTrack.contentHint = 'music';
-
-    if (state.transceivers.screenVideo) {
-      await state.transceivers.screenVideo.sender.replaceTrack(vidTrack);
-      if (vidTrack) await applyScreenVideoQualityParams(state.transceivers.screenVideo.sender);
-    }
-    if (state.transceivers.screenAudio) {
-      await state.transceivers.screenAudio.sender.replaceTrack(audTrack);
-    }
-
     state.isScreenSharing = true;
     state.hasScreenAudio = Boolean(audTrack);
+
     el.toggleScreenBtn.classList.add('active');
     el.screenBtnLabel.textContent = 'Parar Tela';
 
-    if (vidTrack) {
-      vidTrack.onended = () => {
-        if (state.isScreenSharing && state.localScreenStream === newStream) {
-          stopScreenShare();
-        }
-      };
-    }
+    vidTrack.onended = () => {
+      if (state.isScreenSharing && state.localScreenStream === newStream) {
+        stopScreenShare(true);
+      }
+    };
 
     playSfx('screen_on');
     applyRemoteMediaRender();
     syncStateToPartner();
 
+    if (state.remotePeerId) {
+      await startScreenBroadcastToViewer(state.remotePeerId);
+    }
+
     if (state.hasScreenAudio) {
       showToast('🎬 Tela transmitida com áudio estéreo de cinema!');
     } else {
-      showToast('💡 Dica: esta fonte veio sem som. Escolha uma Guia do Chrome ou marque "Compartilhar áudio".');
+      showToast('💡 Tela transmitida sem som. Para som do filme, escolha uma Guia do Chrome ou marque "Compartilhar áudio".');
     }
   } catch (err) {
-    if (err?.name !== 'AbortError' && err?.name !== 'NotAllowedError') {
-      showToast('Não foi possível iniciar a transmissão.');
+    if (err?.name === 'AbortError' || err?.name === 'NotAllowedError') {
+      showToast('Transmissão cancelada ou permissão negada.');
+    } else {
+      showToast(`⚠️ Erro ao transmitir tela: ${err?.message || err?.name || 'falha desconhecida'}`);
     }
   }
 }
 
-async function stopScreenShare() {
-  if (state.transceivers.screenVideo) {
-    await state.transceivers.screenVideo.sender.replaceTrack(null).catch(() => {});
+async function stopScreenShare(clearRemoteDoc = true) {
+  const wasBroadcaster = state.isScreenSharing || state.screenRole === 'broadcaster';
+  const prevScreenId = state.currentScreenId;
+
+  if (state.screenRole === 'broadcaster') {
+    closeScreenPeerConnection();
   }
-  if (state.transceivers.screenAudio) {
-    await state.transceivers.screenAudio.sender.replaceTrack(null).catch(() => {});
-  }
+
   if (state.localScreenStream) {
+    stopSyntheticHelper(state.localScreenStream);
     state.localScreenStream.getTracks().forEach((t) => t.stop());
     state.localScreenStream = null;
   }
@@ -1936,6 +2662,21 @@ async function stopScreenShare() {
 
   applyRemoteMediaRender();
   syncStateToPartner();
+
+  if (clearRemoteDoc && wasBroadcaster) {
+    await transport
+      .setDoc(
+        screenTxDocKey(),
+        {
+          active: false,
+          screenId: prevScreenId,
+          broadcasterId: state.user.id,
+          updatedAt: Date.now()
+        },
+        { merge: true }
+      )
+      .catch(() => {});
+  }
 }
 
 // ============================================================================
@@ -1971,7 +2712,7 @@ async function createHyperbeamSession(apiKey) {
 function mountVirtualBrowser(embedUrl, isCreator) {
   state.isVirtualBrowserActive = true;
   state.virtualBrowserEmbedUrl = embedUrl;
-  if (state.isScreenSharing) stopScreenShare();
+  if (state.isScreenSharing) stopScreenShare(true);
 
   el.mainCinemaScreen.classList.add('live', 'virtual-browser-active');
   el.virtualBrowserIframe.src = embedUrl;
@@ -2131,6 +2872,7 @@ function toggleFullscreen() {
 // AUTENTICAÇÃO FIREBASE (COMPARTILHADA COM FUDIDOFLIX + MODAL FALLBACK)
 // ============================================================================
 function showAuthUnlockModal() {
+  if (IS_LOOPBACK_TEST) return;
   if (el.authUnlockModal) el.authUnlockModal.style.display = 'flex';
 }
 function hideAuthUnlockModal() {
@@ -2176,6 +2918,71 @@ async function loadLobbyAmbientBackdrop() {
 }
 
 // ============================================================================
+// INSPETOR SOMENTE LEITURA PARA QA AUTOMATIZADO (?testmode=loopback)
+// ============================================================================
+if (IS_LOOPBACK_TEST) {
+  const summarizeStats = async (pc) => {
+    if (!pc) return null;
+    const stats = await pc.getStats();
+    let inVidFrames = 0;
+    let outVidFrames = 0;
+    let inAudBytes = 0;
+    let outAudBytes = 0;
+    stats.forEach((r) => {
+      if (r.type === 'inbound-rtp' && r.kind === 'video') inVidFrames += r.framesDecoded || 0;
+      if (r.type === 'outbound-rtp' && r.kind === 'video') outVidFrames += r.framesEncoded || 0;
+      if (r.type === 'inbound-rtp' && r.kind === 'audio') inAudBytes += r.bytesReceived || 0;
+      if (r.type === 'outbound-rtp' && r.kind === 'audio') outAudBytes += r.bytesSent || 0;
+    });
+    return {
+      ice: pc.iceConnectionState,
+      signaling: pc.signalingState,
+      inVidFrames,
+      outVidFrames,
+      inAudBytes,
+      outAudBytes
+    };
+  };
+
+  window.__cineAmorDebug = {
+    async getSnapshot() {
+      const callStats = await summarizeStats(state.callPc);
+      const screenStats = await summarizeStats(state.screenPc);
+      return {
+        peerId: state.user.id,
+        name: getMyDisplayName(),
+        remotePeerId: state.remotePeerId,
+        inCall: state.inCall,
+        isCameraOn: state.isCameraOn,
+        isScreenSharing: state.isScreenSharing,
+        hasScreenAudio: state.hasScreenAudio,
+        screenRole: state.screenRole,
+        dataChannelState: state.dataChannel?.readyState || 'none',
+        callStats,
+        screenStats,
+        dom: {
+          localVideoWidth: el.localVideo?.videoWidth || 0,
+          localVideoHasStream: Boolean(el.localVideo?.srcObject),
+          remoteCamWidth: el.remoteCamVideo?.videoWidth || 0,
+          remoteCamHasStream: Boolean(el.remoteCamVideo?.srcObject),
+          remoteAvatarHidden: el.remoteAvatarPlaceholder?.style.display === 'none',
+          screenVideoWidth: el.screenVideo?.videoWidth || 0,
+          screenVideoHasStream: Boolean(el.screenVideo?.srcObject),
+          mainScreenLive: el.mainCinemaScreen?.classList.contains('live') || false,
+          remoteMicAudioActive: Boolean(el.remoteMicAudio?.srcObject),
+          remoteScreenAudioActive: Boolean(el.remoteScreenAudio?.srcObject),
+          chatMessagesCount: el.chatMessages?.querySelectorAll('.chat-msg').length || 0,
+          chatTexts: Array.from(el.chatMessages?.querySelectorAll('.chat-msg') || []).map(
+            (n) => n.textContent
+          )
+        },
+        runtimeErrors: [...state.runtimeErrors]
+      };
+    }
+  };
+}
+
+// ============================================================================
 // MODAIS E EVENT LISTENERS
 // ============================================================================
 function init() {
@@ -2184,7 +2991,6 @@ function init() {
   populateDeviceSelects();
   loadLobbyAmbientBackdrop();
 
-  // Sync quality selector pills (both Standby inline bar & Modal)
   const syncQualityPills = () => {
     [el.screenQualityGroup, el.standbyQualityGroup].forEach((group) => {
       if (!group) return;
@@ -2199,17 +3005,20 @@ function init() {
     group.querySelectorAll('.q-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.screenQuality = btn.dataset.quality;
-        localStorage.setItem('cinema_screen_quality', state.screenQuality);
+        if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_screen_quality', state.screenQuality);
         syncQualityPills();
       });
     });
   });
 
-  // Firebase Auth & Room Watcher
-  setPersistence(auth, browserLocalPersistence).catch(() => {});
-  onAuthStateChanged(auth, () => {
+  if (IS_LOOPBACK_TEST) {
     subscribeRoom();
-  });
+  } else {
+    setPersistence(auth, browserLocalPersistence).catch(() => {});
+    onAuthStateChanged(auth, () => {
+      subscribeRoom();
+    });
+  }
 
   // Precheck & Enter/Leave
   el.precheckMicBtn.addEventListener('click', togglePrecheckMic);
@@ -2223,7 +3032,7 @@ function init() {
   el.toggleCameraBtn.addEventListener('click', toggleCamera);
 
   const openProjectionModal = () => {
-    if (state.isScreenSharing) return stopScreenShare();
+    if (state.isScreenSharing) return stopScreenShare(true);
     if (state.isVirtualBrowserActive) return unmountVirtualBrowser(true);
     el.projectionChoiceModal.style.display = 'flex';
   };
@@ -2291,12 +3100,12 @@ function init() {
   // Sliders
   el.movieVolumeSlider.addEventListener('input', (e) => {
     state.movieVolume = Number(e.target.value);
-    localStorage.setItem('cinema_movie_vol', String(state.movieVolume));
+    if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_movie_vol', String(state.movieVolume));
     applyAudioVolumes();
   });
   el.partnerVoiceSlider.addEventListener('input', (e) => {
     state.partnerVoiceVolume = Number(e.target.value);
-    localStorage.setItem('cinema_voice_vol', String(state.partnerVoiceVolume));
+    if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_voice_vol', String(state.partnerVoiceVolume));
     getAudioCtx();
     applyAudioVolumes();
   });
@@ -2379,15 +3188,23 @@ function init() {
 
   el.micSelect.addEventListener('change', async (e) => {
     state.selectedMicId = e.target.value;
-    localStorage.setItem('cinema_mic_id', state.selectedMicId);
+    if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_mic_id', state.selectedMicId);
     if (state.inCall && state.localMicStream) {
       try {
         const nextStream = await acquireMicrophoneStream();
         const nextTrack = nextStream.getAudioTracks()[0];
         if (nextTrack) nextTrack.enabled = !state.isMuted;
+        stopSyntheticHelper(state.localMicStream);
         state.localMicStream.getTracks().forEach((t) => t.stop());
         state.localMicStream = nextStream;
-        if (state.transceivers.mic) await state.transceivers.mic.sender.replaceTrack(nextTrack);
+
+        if (state.callPc && nextTrack) {
+          if (state.callSenders.mic) {
+            await state.callSenders.mic.replaceTrack(nextTrack);
+          } else {
+            state.callSenders.mic = state.callPc.addTrack(nextTrack, nextStream);
+          }
+        }
         if (state.micAnalyserStop) state.micAnalyserStop();
         state.micAnalyserStop = attachVuMeter(state.localMicStream, el.activeMicVuFill, (speaking) => {
           el.localTile.classList.toggle('speaking', speaking);
@@ -2402,7 +3219,7 @@ function init() {
 
   el.camSelect.addEventListener('change', async (e) => {
     state.selectedCamId = e.target.value;
-    localStorage.setItem('cinema_cam_id', state.selectedCamId);
+    if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_cam_id', state.selectedCamId);
     if (state.inCall && state.isCameraOn) {
       await toggleCamera();
       await toggleCamera();
@@ -2411,7 +3228,7 @@ function init() {
 
   el.speakerSelect.addEventListener('change', async (e) => {
     state.selectedSpeakerId = e.target.value;
-    localStorage.setItem('cinema_speaker_id', state.selectedSpeakerId);
+    if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_speaker_id', state.selectedSpeakerId);
     for (const aud of [el.remoteMicAudio, el.remoteScreenAudio]) {
       if (aud && typeof aud.setSinkId === 'function' && state.selectedSpeakerId) {
         try {
@@ -2429,7 +3246,12 @@ function init() {
       showToast('Aguardando um parceiro na sala para reconectar.');
       return;
     }
-    attemptAutoReconnect();
+    state.callReconnectNonce += 1;
+    writeMyPresence();
+    startCallWithPartner(state.remotePeerId);
+    if (state.isScreenSharing && state.localScreenStream) {
+      startScreenBroadcastToViewer(state.remotePeerId);
+    }
     showToast('🔄 Reconexão P2P solicitada...');
   });
 
@@ -2462,9 +3284,11 @@ function init() {
     state.user.avatarUrl = newAvatar;
     state.user.color = newColor;
 
-    localStorage.setItem('cinema_user_name', newName);
-    localStorage.setItem('cinema_avatar_url', newAvatar);
-    localStorage.setItem('cinema_user_color', newColor);
+    if (!IS_LOOPBACK_TEST) {
+      localStorage.setItem('cinema_user_name', newName);
+      localStorage.setItem('cinema_avatar_url', newAvatar);
+      localStorage.setItem('cinema_user_color', newColor);
+    }
 
     el.profileModal.style.display = 'none';
 

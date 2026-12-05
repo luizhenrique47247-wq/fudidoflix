@@ -369,6 +369,7 @@ const state = {
   screenSignalingChain: Promise.resolve(),
   screenTxUnsub: null,
   screenRxUnsub: null,
+  screenLiveMetrics: null,
 
   // Presence & Room Listeners
   presenceUnsub: null,
@@ -821,49 +822,153 @@ function renderAvatar(container, name, avatarUrl, bgColor) {
 }
 
 // ============================================================================
-// OTIMIZAÇÃO SEGURA DE SDP PARA TELA (ÁUDIO ESTÉREO DE ALTA QUALIDADE)
+// PRESETS DE QUALIDADE & OTIMIZAÇÃO DE SDP PARA TELA (1080P NÍTIDO + ESTÉREO)
 // ============================================================================
-function optimizeScreenSdpForStereo(sdp) {
+const SCREEN_QUALITY_PRESETS = {
+  hd: {
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    maxBitrate: 8_000_000,
+    startKbps: 3500,
+    minKbps: 1800,
+    maxKbps: 8500
+  },
+  ultra: {
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    maxBitrate: 12_000_000,
+    startKbps: 4500,
+    minKbps: 2500,
+    maxKbps: 12500
+  },
+  eco: {
+    width: 1280,
+    height: 720,
+    fps: 30,
+    maxBitrate: 3_500_000,
+    startKbps: 1800,
+    minKbps: 900,
+    maxKbps: 4000
+  }
+};
+
+function getScreenQualityPreset(qualityKey = state.screenQuality) {
+  return SCREEN_QUALITY_PRESETS[qualityKey] || SCREEN_QUALITY_PRESETS.hd;
+}
+
+function preferHardwareVideoCodecs(pc, videoSender) {
+  try {
+    const caps = typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities?.('video');
+    if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
+    const transceiver = pc.getTransceivers().find((t) => t.sender === videoSender);
+    if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
+
+    const rank = (mime) => {
+      const m = (mime || '').toLowerCase();
+      if (m === 'video/h264') return 0;
+      if (m === 'video/vp9') return 1;
+      if (m === 'video/av1') return 2;
+      if (m === 'video/vp8') return 3;
+      return 4;
+    };
+
+    const sorted = [...caps.codecs].sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+    transceiver.setCodecPreferences(sorted);
+  } catch (err) {
+    console.warn('Aviso ao priorizar codecs de hardware:', err);
+  }
+}
+
+function optimizeScreenSdp(sdp, qualityKey = state.screenQuality) {
   if (!sdp) return sdp;
   const lineSep = sdp.includes('\r\n') ? '\r\n' : '\n';
-  const lines = sdp.split(/\r?\n/);
+  const preset = getScreenQualityPreset(qualityKey);
+  const videoBitrateParams = `x-google-start-bitrate=${preset.startKbps};x-google-min-bitrate=${preset.minKbps};x-google-max-bitrate=${preset.maxKbps}`;
 
-  let inAudio = false;
-  let opusPt = null;
-  for (const line of lines) {
-    if (line.startsWith('m=audio ')) {
-      inAudio = true;
-      continue;
-    }
-    if (line.startsWith('m=')) {
-      inAudio = false;
-      continue;
-    }
-    if (inAudio && !opusPt) {
-      const m = line.match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
-      if (m) opusPt = m[1];
-    }
-  }
+  const sections = sdp.split(/(?=^m=)/m);
+  const rewritten = sections.map((section) => {
+    const lines = section.split(/\r?\n/);
+    const header = lines[0] || '';
 
-  if (!opusPt) return sdp;
-
-  inAudio = false;
-  const out = lines.map((line) => {
-    if (line.startsWith('m=audio ')) inAudio = true;
-    else if (line.startsWith('m=')) inAudio = false;
-
-    if (inAudio && line.startsWith(`a=fmtp:${opusPt} `)) {
-      let cleaned = line
-        .replace(/;?stereo=\d+/g, '')
-        .replace(/;?sprop-stereo=\d+/g, '')
-        .replace(/;?maxaveragebitrate=\d+/g, '');
-      if (!cleaned.endsWith(' ')) cleaned += ';';
-      return `${cleaned}stereo=1;sprop-stereo=1;maxaveragebitrate=160000`;
+    if (header.startsWith('m=audio ')) {
+      let opusPt = null;
+      for (const line of lines) {
+        const m = line.match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+        if (m) {
+          opusPt = m[1];
+          break;
+        }
+      }
+      if (!opusPt) return lines.join(lineSep);
+      return lines
+        .map((line) => {
+          if (!line.startsWith(`a=fmtp:${opusPt} `)) return line;
+          let cleaned = line
+            .replace(/;?stereo=\d+/g, '')
+            .replace(/;?sprop-stereo=\d+/g, '')
+            .replace(/;?maxaveragebitrate=\d+/g, '');
+          if (!cleaned.endsWith(' ') && !cleaned.endsWith(';')) cleaned += ';';
+          return `${cleaned}stereo=1;sprop-stereo=1;maxaveragebitrate=160000`;
+        })
+        .join(lineSep);
     }
-    return line;
+
+    if (header.startsWith('m=video ')) {
+      const videoCodecPts = new Set();
+      for (const line of lines) {
+        const m = line.match(/^a=rtpmap:(\d+)\s+(?:H264|VP9|AV1|VP8)\/\d+/i);
+        if (m) videoCodecPts.add(m[1]);
+      }
+
+      const existingFmtpPts = new Set();
+      let hasBandwidthLine = false;
+      const updated = lines.map((line) => {
+        if (/^b=AS:\d+/.test(line)) {
+          hasBandwidthLine = true;
+          return `b=AS:${preset.maxKbps}`;
+        }
+        const fmtpMatch = line.match(/^a=fmtp:(\d+)\s+(.*)$/);
+        if (fmtpMatch && videoCodecPts.has(fmtpMatch[1])) {
+          existingFmtpPts.add(fmtpMatch[1]);
+          let body = fmtpMatch[2]
+            .replace(/;?x-google-start-bitrate=\d+/g, '')
+            .replace(/;?x-google-min-bitrate=\d+/g, '')
+            .replace(/;?x-google-max-bitrate=\d+/g, '')
+            .replace(/^;+|;+$/g, '');
+          return `a=fmtp:${fmtpMatch[1]} ${body ? `${body};` : ''}${videoBitrateParams}`;
+        }
+        return line;
+      });
+
+      const finalLines = [];
+      let bInserted = hasBandwidthLine;
+      const hasCLine = updated.some((l) => l.startsWith('c='));
+
+      for (let i = 0; i < updated.length; i++) {
+        const line = updated[i];
+        finalLines.push(line);
+
+        if (!bInserted && ((hasCLine && line.startsWith('c=')) || (!hasCLine && i === 0))) {
+          finalLines.push(`b=AS:${preset.maxKbps}`);
+          bInserted = true;
+        }
+
+        const rtpmapMatch = line.match(/^a=rtpmap:(\d+)\s+(?:H264|VP9|AV1|VP8)\/\d+/i);
+        if (rtpmapMatch && !existingFmtpPts.has(rtpmapMatch[1])) {
+          finalLines.push(`a=fmtp:${rtpmapMatch[1]} ${videoBitrateParams}`);
+          existingFmtpPts.add(rtpmapMatch[1]);
+        }
+      }
+
+      return finalLines.join(lineSep);
+    }
+
+    return lines.join(lineSep);
   });
 
-  return out.join(lineSep);
+  return rewritten.join('');
 }
 
 // ============================================================================
@@ -1204,17 +1309,26 @@ function updateRtcStatusUI(label, statusKind = 'waiting') {
 
 async function applyScreenVideoQualityParams(sender) {
   if (!sender || typeof sender.getParameters !== 'function') return;
+  const preset = getScreenQualityPreset(state.screenQuality);
   try {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) {
       // Chromium só permite setParameters em encodings negociados pelo SDP
       return;
     }
-    const isHd = state.screenQuality === 'hd';
-    params.encodings[0].maxBitrate = isHd ? 5_000_000 : 2_200_000;
-    params.encodings[0].maxFramerate = isHd ? 60 : 30;
-    params.degradationPreference = 'maintain-framerate';
-    await sender.setParameters(params);
+    params.encodings[0].maxBitrate = preset.maxBitrate;
+    params.encodings[0].maxFramerate = preset.fps;
+    params.encodings[0].scaleResolutionDownBy = 1.0;
+    params.degradationPreference = 'maintain-resolution';
+    params.encodings[0].priority = 'high';
+    params.encodings[0].networkPriority = 'high';
+    try {
+      await sender.setParameters(params);
+    } catch {
+      delete params.encodings[0].priority;
+      delete params.encodings[0].networkPriority;
+      await sender.setParameters(params);
+    }
   } catch (err) {
     console.warn('Aviso ao ajustar bitrate da tela:', err);
   }
@@ -1664,7 +1778,7 @@ async function startCallWithPartner(remotePeerId) {
   };
 
   subscribeRemoteCallOutbox(remotePeerId, pc);
-  state.statsInterval = setInterval(refreshRtcStats, 4000);
+  state.statsInterval = setInterval(refreshRtcStats, 2500);
 
   if (!polite && (micTrack || camTrack || state.dataChannel)) {
     negotiateCall();
@@ -1701,6 +1815,7 @@ function closeScreenPeerConnection() {
   state.screenAddedRemoteCandidates.clear();
   state.screenPendingRemoteCandidates = [];
   state.screenSignalingChain = Promise.resolve();
+  state.screenLiveMetrics = null;
   state.remoteTracks.screenVideo = null;
   state.remoteTracks.screenAudio = null;
 
@@ -1782,6 +1897,7 @@ async function startScreenBroadcastToViewer(viewerId) {
 
   if (vidTrack) {
     state.screenVideoSender = pc.addTrack(vidTrack, state.localScreenStream);
+    preferHardwareVideoCodecs(pc, state.screenVideoSender);
   }
   if (audTrack) {
     pc.addTrack(audTrack, state.localScreenStream);
@@ -1797,6 +1913,7 @@ async function startScreenBroadcastToViewer(viewerId) {
     if (state.screenPc !== pc) return;
     if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
       if (state.screenVideoSender) applyScreenVideoQualityParams(state.screenVideoSender);
+      refreshRtcStats();
     }
     updateDiagnosticsUI();
   };
@@ -1837,7 +1954,7 @@ async function startScreenBroadcastToViewer(viewerId) {
   });
 
   const offer = await pc.createOffer();
-  const sdp = optimizeScreenSdpForStereo(offer.sdp);
+  const sdp = optimizeScreenSdp(offer.sdp, state.screenQuality);
   await pc.setLocalDescription({ type: 'offer', sdp });
 
   await transport.setDoc(screenTxDocKey(), {
@@ -1918,12 +2035,15 @@ function handleScreenTxSnapshot(snap) {
 
       pc.oniceconnectionstatechange = () => {
         if (state.screenPc !== pc) return;
+        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          refreshRtcStats();
+        }
         updateDiagnosticsUI();
       };
 
       await pc.setRemoteDescription(new RTCSessionDescription(tx.offer));
       const answer = await pc.createAnswer();
-      const ansSdp = optimizeScreenSdpForStereo(answer.sdp);
+      const ansSdp = optimizeScreenSdp(answer.sdp, tx.quality || 'hd');
       await pc.setLocalDescription({ type: 'answer', sdp: ansSdp });
 
       await transport.setDoc(screenRxDocKey(), {
@@ -1967,28 +2087,92 @@ function subscribeScreenSignaling() {
 // DIAGNÓSTICO EM TEMPO REAL
 // ============================================================================
 async function refreshRtcStats() {
-  if (!state.callPc) return;
-  try {
-    const stats = await state.callPc.getStats();
-    let activePair = null;
-    stats.forEach((report) => {
-      if (report.type === 'candidate-pair' && report.nominated && report.state === 'succeeded') {
-        activePair = report;
+  if (state.callPc) {
+    try {
+      const stats = await state.callPc.getStats();
+      let activePair = null;
+      stats.forEach((report) => {
+        if (report.type === 'candidate-pair' && report.nominated && report.state === 'succeeded') {
+          activePair = report;
+        }
+      });
+      if (activePair) {
+        const localCand = stats.get(activePair.localCandidateId);
+        const remoteCand = stats.get(activePair.remoteCandidateId);
+        const usesRelay =
+          localCand?.candidateType === 'relay' || remoteCand?.candidateType === 'relay';
+        state.lastRouteType = usesRelay ? 'TURN Relay (Firewall Bypass)' : 'P2P Direto';
+        if (typeof activePair.currentRoundTripTime === 'number' && !state.lastRttMs) {
+          state.lastRttMs = Math.round(activePair.currentRoundTripTime * 1000);
+        }
       }
-    });
-    if (activePair) {
-      const localCand = stats.get(activePair.localCandidateId);
-      const remoteCand = stats.get(activePair.remoteCandidateId);
-      const usesRelay =
-        localCand?.candidateType === 'relay' || remoteCand?.candidateType === 'relay';
-      state.lastRouteType = usesRelay ? 'TURN Relay (Firewall Bypass)' : 'P2P Direto';
-      if (typeof activePair.currentRoundTripTime === 'number' && !state.lastRttMs) {
-        state.lastRttMs = Math.round(activePair.currentRoundTripTime * 1000);
-      }
+    } catch {
+      // Ignore stats errors
     }
-  } catch {
-    // Ignore stats errors
   }
+
+  if (state.screenPc && (state.isScreenSharing || state.screenRole === 'viewer')) {
+    try {
+      const stats = await state.screenPc.getStats();
+      const targetType = state.isScreenSharing ? 'outbound-rtp' : 'inbound-rtp';
+      let videoRtp = null;
+      let activePair = null;
+
+      stats.forEach((report) => {
+        if (report.type === targetType && report.kind === 'video') {
+          if (!videoRtp || (report.bytesSent || report.bytesReceived || 0) > (videoRtp.bytesSent || videoRtp.bytesReceived || 0)) {
+            videoRtp = report;
+          }
+        }
+        if (report.type === 'candidate-pair' && report.nominated && report.state === 'succeeded') {
+          activePair = report;
+        }
+      });
+
+      if (videoRtp) {
+        const nowTs = videoRtp.timestamp || Date.now();
+        const totalBytes = Number(state.isScreenSharing ? videoRtp.bytesSent : videoRtp.bytesReceived) || 0;
+        const prev = state.screenLiveMetrics;
+        let mbps = prev?.mbps ?? null;
+        if (prev && prev.prevTs && nowTs > prev.prevTs && totalBytes >= prev.prevBytes) {
+          const dtSec = (nowTs - prev.prevTs) / 1000;
+          if (dtSec > 0.2) {
+            mbps = ((totalBytes - prev.prevBytes) * 8) / (dtSec * 1_000_000);
+          }
+        }
+
+        const codecReport = videoRtp.codecId ? stats.get(videoRtp.codecId) : null;
+        const codecName = codecReport?.mimeType ? codecReport.mimeType.replace('video/', '').toUpperCase() : '';
+        let routeLabel = '';
+        if (activePair) {
+          const lc = stats.get(activePair.localCandidateId);
+          const rc = stats.get(activePair.remoteCandidateId);
+          const usesTurn = lc?.candidateType === 'relay' || rc?.candidateType === 'relay';
+          routeLabel = usesTurn ? 'TURN' : 'P2P';
+        }
+
+        state.screenLiveMetrics = {
+          width: videoRtp.frameWidth || 0,
+          height: videoRtp.frameHeight || 0,
+          fps: videoRtp.framesPerSecond ? Math.round(videoRtp.framesPerSecond) : 0,
+          mbps,
+          codec: codecName,
+          route: routeLabel,
+          limitReason:
+            videoRtp.qualityLimitationReason && videoRtp.qualityLimitationReason !== 'none'
+              ? videoRtp.qualityLimitationReason
+              : '',
+          prevBytes: totalBytes,
+          prevTs: nowTs
+        };
+      }
+    } catch {
+      // Ignore screen stats errors
+    }
+  } else {
+    state.screenLiveMetrics = null;
+  }
+
   updateDiagnosticsUI();
 }
 
@@ -2004,10 +2188,23 @@ function updateDiagnosticsUI() {
   }
   if (el.diagSlot2) {
     const screenIce = state.screenPc ? state.screenPc.iceConnectionState : '';
-    el.diagSlot2.textContent =
-      (state.isScreenSharing || (state.screenRole === 'viewer' && state.remoteTracks.screenVideo))
-        ? `Transmitindo (${screenIce || 'ativo'})`
-        : 'Standby';
+    const isScreenActive =
+      state.isScreenSharing || (state.screenRole === 'viewer' && state.remoteTracks.screenVideo);
+    if (!isScreenActive) {
+      el.diagSlot2.textContent = 'Standby';
+    } else if (state.screenLiveMetrics && state.screenLiveMetrics.width > 0) {
+      const m = state.screenLiveMetrics;
+      const parts = [`${m.width}x${m.height}`];
+      if (m.fps) parts[0] += ` @ ${m.fps}fps`;
+      if (m.mbps !== null) parts.push(`${m.mbps.toFixed(1)} Mbps`);
+      if (m.codec) parts.push(m.codec);
+      if (m.route) parts.push(m.route);
+      let summary = parts.join(' • ');
+      if (m.limitReason) summary += ` (limit: ${m.limitReason})`;
+      el.diagSlot2.textContent = summary;
+    } else {
+      el.diagSlot2.textContent = `Transmitindo (${screenIce || 'ativo'})`;
+    }
   }
   if (el.diagSlot3) {
     const hasScreenAudioLive =
@@ -2207,15 +2404,16 @@ async function acquireCameraStream() {
 async function acquireScreenStream() {
   if (IS_LOOPBACK_TEST) return createSyntheticScreenStream();
 
-  const isHd = state.screenQuality === 'hd';
+  const preset = getScreenQualityPreset(state.screenQuality);
+  const videoIdeal = {
+    cursor: 'always',
+    frameRate: { ideal: preset.fps },
+    width: { ideal: preset.width },
+    height: { ideal: preset.height }
+  };
   const attempts = [
     {
-      video: {
-        cursor: 'always',
-        frameRate: { ideal: isHd ? 60 : 30 },
-        width: { ideal: isHd ? 1920 : 1280 },
-        height: { ideal: isHd ? 1080 : 720 }
-      },
+      video: videoIdeal,
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
@@ -2228,10 +2426,11 @@ async function acquireScreenStream() {
       windowAudio: 'window'
     },
     {
-      video: true,
+      video: videoIdeal,
       audio: { restrictOwnAudio: true },
       systemAudio: 'include'
     },
+    { video: videoIdeal, audio: true },
     { video: true, audio: true },
     { video: true, audio: false }
   ];
@@ -2597,7 +2796,7 @@ async function startScreenShare() {
     const audTrack = newStream.getAudioTracks()[0] || null;
     if (!vidTrack) throw new Error('Track de vídeo da tela não disponível.');
 
-    if ('contentHint' in vidTrack) vidTrack.contentHint = 'motion';
+    if ('contentHint' in vidTrack) vidTrack.contentHint = 'detail';
     if (audTrack && 'contentHint' in audTrack) audTrack.contentHint = 'music';
 
     if (state.localScreenStream) {

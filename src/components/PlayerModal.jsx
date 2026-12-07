@@ -1,5 +1,25 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { ArrowLeft, X, ListVideo, SkipForward, Loader2, Eye, Server, Heart, Zap } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import {
+  ArrowLeft,
+  X,
+  ListVideo,
+  SkipForward,
+  Loader2,
+  Eye,
+  Server,
+  Heart,
+  Zap,
+  Shield,
+  ShieldOff,
+  SlidersHorizontal,
+  Volume2,
+  Moon,
+  Sun,
+  Maximize2,
+  PictureInPicture2,
+  RotateCcw,
+  Play
+} from 'lucide-react';
 import { fetchTMDB, IMG_POSTER_URL } from '../services/api';
 import * as Storage from '../services/storageService';
 import NetflixDropdown from './NetflixDropdown';
@@ -11,6 +31,41 @@ import {
   publishWatchPartyPlayback,
   stopWatchParty
 } from '../services/watchPartyService';
+
+function formatTime(totalSeconds) {
+  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const secs = sec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatResolutionBadge(width, height) {
+  const w = Number(width || 0);
+  const h = Number(height || 0);
+  if (h <= 0 && w <= 0) return null;
+  if (h >= 2100 || w >= 3800) {
+    return { label: '4K', badgeClass: 'bg-amber-500/20 text-amber-300 border-amber-400/40' };
+  }
+  if (h >= 1000 || w >= 1880) {
+    return { label: '1080p', badgeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40' };
+  }
+  if (h >= 700 || w >= 1240) {
+    return { label: '720p', badgeClass: 'bg-sky-500/20 text-sky-300 border-sky-400/40' };
+  }
+  return { label: `${h || w}p`, badgeClass: 'bg-white/10 text-zinc-200 border-white/20' };
+}
+
+const DEFAULT_ENHANCEMENTS = {
+  boostPct: 100,
+  nightMode: false,
+  darkScene: false,
+  playbackRate: 1,
+  zoom219: false
+};
 
 function getSeriesSlug(itemData) {
   if (!itemData) return '';
@@ -106,8 +161,34 @@ export default function PlayerModal({
   // Auto-hiding Netflix Top HUD
   const [hudVisible, setHudVisible] = useState(true);
   const [serverMenuOpen, setServerMenuOpen] = useState(false);
+  const [enhancementsOpen, setEnhancementsOpen] = useState(false);
   const hudTimerRef = useRef(null);
   const videoRef = useRef(null);
+
+  // Extensão Plus: Bloqueio de Pop-ups, Selo de Resolução, Progresso Real, Auto-Next e Ajustes Extras
+  const [popupBlockerOn, setPopupBlockerOn] = useState(() => {
+    try {
+      return localStorage.getItem('fudidoFlixPopupBlocker') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [blockedPopupsCount, setBlockedPopupsCount] = useState(0);
+  const [videoMeta, setVideoMeta] = useState(null);
+  const [enhancements, setEnhancements] = useState(DEFAULT_ENHANCEMENTS);
+  const [autoNextCountdown, setAutoNextCountdown] = useState(null);
+
+  const popupBlockerOnRef = useRef(popupBlockerOn);
+  const enhancementsRef = useRef(enhancements);
+  const latestProgressRef = useRef({ currentTime: 0, duration: 0 });
+  const lastRemoteSyncAtRef = useRef(0);
+  const completedReportedRef = useRef(false);
+  const resumeRequestedForKeyRef = useRef('');
+  const autoNextDismissedRef = useRef(false);
+  const blockedToastShownRef = useRef(false);
+  const directLastProgressEmitRef = useRef(0);
+  const directAudioRef = useRef({ ctx: null, source: null, compressor: null, gain: null, videoEl: null });
+  const preDuckDirectVolumeRef = useRef(null);
 
   // Watch Party ("Assistir Juntos") + Extensão Chrome Bridge
   const myWpClientId = getWatchPartyClientId();
@@ -137,7 +218,7 @@ export default function PlayerModal({
   const revealHud = () => {
     setHudVisible(true);
     if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
-    if (!serverMenuOpen && !epListOpen) {
+    if (!serverMenuOpen && !epListOpen && !enhancementsOpen) {
       hudTimerRef.current = setTimeout(() => {
         setHudVisible(false);
       }, 3600);
@@ -149,13 +230,158 @@ export default function PlayerModal({
     return () => {
       if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
     };
-  }, [serverMenuOpen, epListOpen, playerUrl]);
+  }, [serverMenuOpen, epListOpen, enhancementsOpen, playerUrl]);
+
+  useEffect(() => {
+    popupBlockerOnRef.current = popupBlockerOn;
+  }, [popupBlockerOn]);
+
+  useEffect(() => {
+    enhancementsRef.current = enhancements;
+  }, [enhancements]);
 
   useEffect(() => {
     setExtVideoConnected(false);
-  }, [playerUrl]);
+    setVideoMeta(null);
+    setAutoNextCountdown(null);
+    autoNextDismissedRef.current = false;
+    completedReportedRef.current = false;
+    latestProgressRef.current = { currentTime: 0, duration: 0 };
+    resumeRequestedForKeyRef.current = '';
+  }, [id, type, currentSeason, currentEpisode, playerUrl]);
 
-  // Bridge <-> Extensão Chrome (Assistir Juntos)
+  const mediaTitle =
+    effectiveItemData?.title || effectiveItemData?.name || (isTrailer ? 'Trailer' : 'Reproduzindo');
+
+  const nextEpisodeTarget = useMemo(() => {
+    if (type !== 'tv' || isTrailer || seasons.length === 0) return null;
+    const currentSeasonData = seasons.find((s) => s.season_number === currentSeason);
+    const maxEpisodes = currentSeasonData ? currentSeasonData.episode_count : 99;
+    if (currentEpisode < maxEpisodes) {
+      return { season: currentSeason, episode: currentEpisode + 1 };
+    }
+    const nextSeasonIdx = seasons.findIndex((s) => s.season_number === currentSeason) + 1;
+    if (nextSeasonIdx > 0 && nextSeasonIdx < seasons.length) {
+      return { season: seasons[nextSeasonIdx].season_number, episode: 1 };
+    }
+    return null;
+  }, [type, isTrailer, seasons, currentSeason, currentEpisode]);
+
+  const playerContextRef = useRef({});
+  playerContextRef.current = {
+    id,
+    type,
+    isTrailer,
+    currentSeason,
+    currentEpisode,
+    server,
+    playerUrl,
+    mediaTitle,
+    effectiveItemData,
+    nextEpisodeTarget,
+    autoNextCountdown
+  };
+
+  const handleProgressTick = ({ currentTime, duration, reason = 'tick' }) => {
+    const ctx = playerContextRef.current;
+    if (ctx.isTrailer || !ctx.id || !Number.isFinite(duration) || duration <= 30) return;
+
+    latestProgressRef.current = { currentTime, duration };
+    const shouldSyncRemote =
+      reason === 'pause' ||
+      reason === 'close' ||
+      reason === 'ended' ||
+      Date.now() - lastRemoteSyncAtRef.current >= 180000;
+
+    const res = Storage.savePlaybackProgress(
+      {
+        id: ctx.id,
+        type: ctx.type,
+        title: ctx.mediaTitle,
+        poster_path: ctx.effectiveItemData?.poster_path || '',
+        backdrop_path: ctx.effectiveItemData?.backdrop_path || '',
+        vote_average: ctx.effectiveItemData?.vote_average ?? null,
+        release_date: ctx.effectiveItemData?.release_date || ctx.effectiveItemData?.first_air_date || '',
+        season: ctx.currentSeason,
+        episode: ctx.currentEpisode,
+        server: ctx.server,
+        currentTime,
+        duration
+      },
+      { syncRemote: shouldSyncRemote, ended: reason === 'ended' }
+    );
+
+    if (res?.syncedRemote) {
+      lastRemoteSyncAtRef.current = Date.now();
+    }
+    if (res?.status === 'completed' && !completedReportedRef.current) {
+      completedReportedRef.current = true;
+      showToast('✓ Marcado como visto', 'info');
+    }
+  };
+
+  const maybeRequestResumeSeek = (directVideoEl = null) => {
+    const ctx = playerContextRef.current;
+    if (ctx.isTrailer || watchPartyOnRef.current || !ctx.id) return;
+    const key = `${ctx.type}-${ctx.id}-${ctx.currentSeason}-${ctx.currentEpisode}-${ctx.playerUrl}`;
+    if (resumeRequestedForKeyRef.current === key) return;
+
+    const saved = Storage.getPlaybackProgress(
+      ctx.id,
+      ctx.type,
+      ctx.type === 'tv' ? ctx.currentSeason : null,
+      ctx.type === 'tv' ? ctx.currentEpisode : null
+    );
+
+    if (!saved || Number(saved.currentTime || 0) < 120 || Number(saved.progressPct || 0) >= 90) {
+      resumeRequestedForKeyRef.current = key;
+      return;
+    }
+
+    resumeRequestedForKeyRef.current = key;
+    if (directVideoEl) {
+      const target = Math.max(0, Number(saved.currentTime) - 5);
+      if (
+        Number.isFinite(directVideoEl.duration) &&
+        target > 10 &&
+        target < directVideoEl.duration - 15 &&
+        Math.abs(directVideoEl.currentTime - target) > 8
+      ) {
+        try {
+          directVideoEl.currentTime = target;
+          showToast(`⏩ Retomado em ${formatTime(target)}`, 'info');
+        } catch {
+          // Ignore seek error before load
+        }
+      }
+      return;
+    }
+
+    window.postMessage(
+      {
+        source: 'FF_SYNC_APP',
+        type: 'FF_RESUME_SEEK',
+        currentTime: Number(saved.currentTime)
+      },
+      '*'
+    );
+  };
+
+  const triggerAutoNextIfEligible = () => {
+    const ctx = playerContextRef.current;
+    if (
+      ctx.type !== 'tv' ||
+      ctx.isTrailer ||
+      !ctx.nextEpisodeTarget ||
+      autoNextDismissedRef.current ||
+      ctx.autoNextCountdown !== null
+    ) {
+      return;
+    }
+    setAutoNextCountdown(5);
+  };
+
+  // Bridge <-> Extensão Chrome (Sempre ativo com Player aberto: Progresso, Pop-ups, Resolução, Auto-Next, Ajustes & Sync)
   useEffect(() => {
     if (isTrailer) return;
 
@@ -165,11 +391,77 @@ export default function PlayerModal({
 
       if (msg.type === 'FF_EXT_READY') {
         setExtReady(true);
+        window.postMessage(
+          {
+            source: 'FF_SYNC_APP',
+            type: 'FF_SET_PLAYER_OPEN',
+            open: true,
+            popupBlocker: popupBlockerOnRef.current
+          },
+          '*'
+        );
+        window.postMessage(
+          { source: 'FF_SYNC_APP', type: 'FF_SET_POPUP_BLOCKER', enabled: popupBlockerOnRef.current },
+          '*'
+        );
         if (watchPartyOnRef.current) {
           window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: true }, '*');
         }
       } else if (msg.type === 'FF_IFRAME_VIDEO_FOUND') {
         setExtVideoConnected(true);
+        window.postMessage(
+          {
+            source: 'FF_SYNC_APP',
+            type: 'FF_APPLY_ENHANCEMENTS',
+            ...enhancementsRef.current
+          },
+          '*'
+        );
+        maybeRequestResumeSeek(null);
+      } else if (msg.type === 'FF_VIDEO_META') {
+        const badge = formatResolutionBadge(msg.videoWidth, msg.videoHeight);
+        if (badge) {
+          setVideoMeta({ width: msg.videoWidth, height: msg.videoHeight, ...badge });
+        }
+        maybeRequestResumeSeek(null);
+      } else if (msg.type === 'FF_VIDEO_PROGRESS') {
+        handleProgressTick({
+          currentTime: Number(msg.currentTime || 0),
+          duration: Number(msg.duration || 0),
+          reason: msg.reason || 'tick'
+        });
+      } else if (msg.type === 'FF_EPISODE_ENDING') {
+        triggerAutoNextIfEligible();
+      } else if (msg.type === 'FF_RESUMED') {
+        showToast(`⏩ Retomado em ${formatTime(msg.resumedAt)}`, 'info');
+      } else if (msg.type === 'FF_POPUP_BLOCKED') {
+        setBlockedPopupsCount((c) => c + 1);
+        if (!blockedToastShownRef.current) {
+          blockedToastShownRef.current = true;
+          showToast('🛡️ Pop-up bloqueado automaticamente!', 'info');
+        }
+      } else if (msg.type === 'FF_WEBAUDIO_UNSUPPORTED') {
+        setEnhancements((prev) => ({ ...prev, boostPct: 100, nightMode: false }));
+        showToast(
+          'Este servidor bloqueia boost de áudio (CORS). Teste no ViewPlayer ou AutoEmbed.',
+          'info'
+        );
+      } else if (msg.type === 'FF_PIP_ERROR') {
+        showToast('Picture-in-Picture não disponível neste player.', 'info');
+      } else if (msg.type === 'FF_DUCK_MEDIA') {
+        const v = videoRef.current;
+        if (v) {
+          if (msg.active) {
+            if (preDuckDirectVolumeRef.current === null) {
+              preDuckDirectVolumeRef.current = Math.max(0, Math.min(1, Number(v.volume ?? 1)));
+            }
+            const factor = Math.max(0.15, Math.min(0.7, Number(msg.factor || 0.35)));
+            v.volume = Math.max(0.05, preDuckDirectVolumeRef.current * factor);
+          } else if (preDuckDirectVolumeRef.current !== null) {
+            v.volume = preDuckDirectVolumeRef.current;
+            preDuckDirectVolumeRef.current = null;
+          }
+        }
       } else if (msg.type === 'FF_AUTOPLAY_BLOCKED') {
         showToast('Clique 1 vez dentro do player para liberar o Play automático!', 'info');
       } else if (msg.type === 'FF_LOCAL_VIDEO_EVENT') {
@@ -199,17 +491,58 @@ export default function PlayerModal({
       }
     };
 
+    const handlePageHide = () => {
+      const latest = latestProgressRef.current;
+      if (latest.duration > 30 && latest.currentTime > 0) {
+        handleProgressTick({
+          currentTime: latest.currentTime,
+          duration: latest.duration,
+          reason: 'close'
+        });
+      }
+      window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_PLAYER_OPEN', open: false }, '*');
+    };
+
     window.addEventListener('message', handleExtMessage);
+    window.addEventListener('pagehide', handlePageHide);
+    window.postMessage(
+      {
+        source: 'FF_SYNC_APP',
+        type: 'FF_SET_PLAYER_OPEN',
+        open: true,
+        popupBlocker: popupBlockerOnRef.current
+      },
+      '*'
+    );
     window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_EXT_PING' }, '*');
 
     return () => {
       window.removeEventListener('message', handleExtMessage);
+      window.removeEventListener('pagehide', handlePageHide);
+      const latest = latestProgressRef.current;
+      if (latest.duration > 30 && latest.currentTime > 0) {
+        handleProgressTick({
+          currentTime: latest.currentTime,
+          duration: latest.duration,
+          reason: 'close'
+        });
+      }
+      window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_PLAYER_OPEN', open: false }, '*');
       window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: false }, '*');
     };
   }, [isTrailer]);
 
   useEffect(() => {
     if (isTrailer) return;
+    window.postMessage(
+      {
+        source: 'FF_SYNC_APP',
+        type: 'FF_SET_PLAYER_OPEN',
+        open: true,
+        popupBlocker: popupBlockerOnRef.current
+      },
+      '*'
+    );
     window.postMessage(
       { source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: Boolean(watchPartyOn) },
       '*'
@@ -281,16 +614,22 @@ export default function PlayerModal({
     };
   }, [id, type, isTrailer]);
 
-  // 2. Save watched TV episode ONLY for series
+  // 2. Fallback: salva episódio assistido imediatamente apenas se não houver extensão nem stream direto (com extensão/direto salva em >= 90%)
   useEffect(() => {
-    if (isTrailer || type !== 'tv' || !id) return;
+    const hasDirect = Boolean(
+      type === 'channel' ||
+        (resolvedStreamUrl &&
+          currentSeason === normalizedInitialSeason &&
+          currentEpisode === normalizedInitialEpisode)
+    );
+    if (isTrailer || type !== 'tv' || !id || extReady || hasDirect) return;
     Storage.saveWatchedEpisode({
       id,
       type: 'tv',
       season: currentSeason,
       episode: currentEpisode
     });
-  }, [id, type, currentSeason, currentEpisode, isTrailer]);
+  }, [id, type, currentSeason, currentEpisode, isTrailer, extReady, resolvedStreamUrl, normalizedInitialSeason, normalizedInitialEpisode]);
 
   // 3. Pure player URL resolution (never writes to Firestore on server switch or IMDb resolve)
   useEffect(() => {
@@ -622,7 +961,132 @@ export default function PlayerModal({
     window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_QUERY_STATE' }, '*');
   };
 
+  const handleTogglePopupBlocker = () => {
+    const next = !popupBlockerOn;
+    setPopupBlockerOn(next);
+    try {
+      localStorage.setItem('fudidoFlixPopupBlocker', String(next));
+    } catch {
+      // Ignore storage error
+    }
+    window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_POPUP_BLOCKER', enabled: next }, '*');
+    showToast(
+      next ? '🛡️ Bloqueador de pop-ups ativado.' : 'Bloqueador de pop-ups pausado.',
+      'info'
+    );
+  };
+
+  const applyDirectEnhancements = (opts, requestPiP = false) => {
+    const v = videoRef.current;
+    if (!v) return;
+    try {
+      v.playbackRate = Math.max(0.5, Math.min(2.5, Number(opts.playbackRate || 1)));
+    } catch {
+      // Ignore
+    }
+    v.style.filter = opts.darkScene ? 'brightness(1.3) contrast(1.12)' : '';
+    v.style.objectFit = opts.zoom219 ? 'cover' : '';
+
+    const needsWebAudio = Number(opts.boostPct || 100) > 100 || Boolean(opts.nightMode);
+    if (needsWebAudio || directAudioRef.current.videoEl === v) {
+      if (directAudioRef.current.videoEl !== v) {
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtx) {
+            const ctx = new AudioCtx();
+            const source = ctx.createMediaElementSource(v);
+            const compressor = ctx.createDynamicsCompressor();
+            const gain = ctx.createGain();
+            source.connect(compressor);
+            compressor.connect(gain);
+            gain.connect(ctx.destination);
+            directAudioRef.current = { ctx, source, compressor, gain, videoEl: v };
+          }
+        } catch {
+          showToast('Boost de áudio indisponível para esta fonte.', 'info');
+          setEnhancements((prev) => ({ ...prev, boostPct: 100, nightMode: false }));
+          return;
+        }
+      }
+      const { ctx, compressor, gain } = directAudioRef.current;
+      if (ctx?.state === 'suspended') ctx.resume().catch(() => {});
+      if (compressor) {
+        if (opts.nightMode) {
+          compressor.threshold.value = -28;
+          compressor.knee.value = 24;
+          compressor.ratio.value = 10;
+          compressor.attack.value = 0.005;
+          compressor.release.value = 0.25;
+        } else {
+          compressor.threshold.value = 0;
+          compressor.knee.value = 0;
+          compressor.ratio.value = 1;
+        }
+      }
+      if (gain) {
+        gain.gain.value = Math.max(1, Math.min(2, Number(opts.boostPct || 100) / 100));
+      }
+    }
+
+    if (requestPiP) {
+      if (document.pictureInPictureElement) {
+        document.exitPictureInPicture().catch(() => showToast('PiP indisponível.', 'info'));
+      } else if (v.requestPictureInPicture) {
+        v.requestPictureInPicture().catch(() => showToast('PiP indisponível.', 'info'));
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (isTrailer) return;
+    window.postMessage(
+      {
+        source: 'FF_SYNC_APP',
+        type: 'FF_APPLY_ENHANCEMENTS',
+        ...enhancements
+      },
+      '*'
+    );
+    if (isDirectVideo) {
+      applyDirectEnhancements(enhancements, false);
+    }
+  }, [enhancements, isTrailer, isDirectVideo]);
+
+  useEffect(() => {
+    return () => {
+      if (directAudioRef.current.ctx) {
+        directAudioRef.current.ctx.close().catch(() => {});
+        directAudioRef.current = { ctx: null, source: null, compressor: null, gain: null, videoEl: null };
+      }
+      if (videoRef.current && preDuckDirectVolumeRef.current !== null) {
+        videoRef.current.volume = preDuckDirectVolumeRef.current;
+        preDuckDirectVolumeRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleTriggerPiP = () => {
+    if (isDirectVideo) {
+      applyDirectEnhancements(enhancements, true);
+      return;
+    }
+    if (!extReady) {
+      showToast('Instale a extensão FudidoFlix Plus para usar o PiP neste servidor.', 'info');
+      return;
+    }
+    window.postMessage(
+      {
+        source: 'FF_SYNC_APP',
+        type: 'FF_APPLY_ENHANCEMENTS',
+        ...enhancements,
+        requestPiP: true
+      },
+      '*'
+    );
+  };
+
   const handleNextEpisode = () => {
+    setAutoNextCountdown(null);
     const currentSeasonData = seasons.find((s) => s.season_number === currentSeason);
     const maxEpisodes = currentSeasonData ? currentSeasonData.episode_count : 99;
 
@@ -644,10 +1108,32 @@ export default function PlayerModal({
     }
   };
 
+  useEffect(() => {
+    if (autoNextCountdown === null) return;
+    if (autoNextCountdown <= 0) {
+      setAutoNextCountdown(null);
+      handleNextEpisode();
+      return;
+    }
+    const timer = setTimeout(() => {
+      setAutoNextCountdown((prev) => (prev !== null ? prev - 1 : null));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [autoNextCountdown]);
+
   const handleClose = () => {
+    const latest = latestProgressRef.current;
+    if (latest.duration > 30 && latest.currentTime > 0) {
+      handleProgressTick({
+        currentTime: latest.currentTime,
+        duration: latest.duration,
+        reason: 'close'
+      });
+    }
     if (watchPartyOn && wpSessionIdRef.current && watchPartySession?.active) {
       stopWatchParty(wpSessionIdRef.current).catch(() => {});
     }
+    window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_PLAYER_OPEN', open: false }, '*');
     window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: false }, '*');
     onClose();
     if (onPlayerClose) {
@@ -699,8 +1185,12 @@ export default function PlayerModal({
     label: `Temporada ${s.season_number} (${s.episode_count} ep.)`
   }));
 
-  const mediaTitle =
-    effectiveItemData?.title || effectiveItemData?.name || (isTrailer ? 'Trailer' : 'Reproduzindo');
+  const hasModifiedEnhancements =
+    enhancements.boostPct !== 100 ||
+    enhancements.nightMode ||
+    enhancements.darkScene ||
+    enhancements.playbackRate !== 1 ||
+    enhancements.zoom219;
 
   return (
     <div className="fixed inset-0 z-[120] bg-black flex flex-col select-none overflow-hidden animate-fade-in">
@@ -715,12 +1205,12 @@ export default function PlayerModal({
       <div
         onMouseEnter={revealHud}
         className={`absolute top-0 left-0 right-0 z-40 px-4 sm:px-8 pt-4 pb-10 bg-gradient-to-b from-black/90 via-black/45 to-transparent flex items-center justify-between gap-4 transition-all duration-300 ${
-          hudVisible || serverMenuOpen || epListOpen
+          hudVisible || serverMenuOpen || epListOpen || enhancementsOpen
             ? 'opacity-100 translate-y-0 pointer-events-auto'
             : 'opacity-0 -translate-y-2 pointer-events-none'
         }`}
       >
-        {/* Left: Back button + Title + Episode pill */}
+        {/* Left: Back button + Title + Episode pill + Resolution Badge */}
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
@@ -732,7 +1222,7 @@ export default function PlayerModal({
             <ArrowLeft className="w-5 h-5" />
           </button>
 
-          <div className="min-w-0 flex items-center gap-2.5">
+          <div className="min-w-0 flex items-center gap-2">
             <h3 className="text-sm sm:text-base font-bold text-white truncate drop-shadow">
               {mediaTitle}
             </h3>
@@ -741,13 +1231,230 @@ export default function PlayerModal({
                 T{currentSeason} · E{String(currentEpisode).padStart(2, '0')}
               </span>
             )}
+            {videoMeta && !isTrailer && (
+              <span
+                className={`shrink-0 text-[10px] font-extrabold tracking-wide px-1.5 py-0.5 rounded-[3px] border ${videoMeta.badgeClass}`}
+                title={`${videoMeta.width}×${videoMeta.height}`}
+              >
+                {videoMeta.label}
+              </span>
+            )}
           </div>
         </div>
 
-        {/* Right: Watch Party + Server Selector Dropdown + TV Episode Controls */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Right: Pop-up Shield + Player Adjustments + Watch Party + Server Selector + TV Controls */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 relative">
           {!isTrailer && (
             <>
+              {!isDirectVideo && (
+                <button
+                  type="button"
+                  onClick={handleTogglePopupBlocker}
+                  className={`relative h-9 sm:h-10 px-2.5 sm:px-3 rounded-[4px] border flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    popupBlockerOn
+                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/35'
+                      : 'bg-black/80 hover:bg-black text-zinc-400 border-white/20'
+                  }`}
+                  title={
+                    popupBlockerOn
+                      ? 'Bloqueador cirúrgico de pop-ups ativo (via extensão)'
+                      : 'Bloqueador de pop-ups desativado'
+                  }
+                >
+                  {popupBlockerOn ? (
+                    <Shield className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <ShieldOff className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="hidden xl:inline">Pop-ups</span>
+                  {blockedPopupsCount > 0 && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-emerald-500 text-black leading-tight">
+                      {blockedPopupsCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEnhancementsOpen((o) => !o);
+                    setServerMenuOpen(false);
+                  }}
+                  className={`h-9 sm:h-10 px-2.5 sm:px-3 rounded-[4px] border flex items-center gap-1.5 text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                    enhancementsOpen || hasModifiedEnhancements
+                      ? 'bg-white text-black border-white'
+                      : 'bg-black/80 hover:bg-black text-white border-white/25'
+                  }`}
+                  title="Ajustes do player (Volume Boost, Modo Madrugada, Cena Escura, Velocidade, Zoom, PiP)"
+                >
+                  <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                  <span className="hidden lg:inline">Ajustes</span>
+                  {hasModifiedEnhancements && !enhancementsOpen && (
+                    <span className="w-2 h-2 rounded-full bg-[#E50914]" />
+                  )}
+                </button>
+
+                {enhancementsOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-40"
+                      onClick={() => setEnhancementsOpen(false)}
+                    />
+                    <div className="absolute right-0 top-full mt-2 w-72 sm:w-80 bg-[#141417]/95 backdrop-blur-md border border-white/15 rounded-lg shadow-[0_20px_50px_rgba(0,0,0,0.95)] p-4 z-50 text-white space-y-4">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                        <span className="text-sm font-bold flex items-center gap-2">
+                          <SlidersHorizontal className="w-4 h-4 text-[#E50914]" />
+                          Ajustes do Player
+                        </span>
+                        {hasModifiedEnhancements && (
+                          <button
+                            type="button"
+                            onClick={() => setEnhancements(DEFAULT_ENHANCEMENTS)}
+                            className="text-[11px] font-semibold text-zinc-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Resetar
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Volume Boost 100% - 200% */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-zinc-200 flex items-center gap-1.5">
+                            <Volume2 className="w-3.5 h-3.5 text-[#E50914]" />
+                            Volume Boost
+                          </span>
+                          <span className="font-bold text-white tabular-nums">
+                            {enhancements.boostPct}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={100}
+                          max={200}
+                          step={10}
+                          value={enhancements.boostPct}
+                          onChange={(e) =>
+                            setEnhancements((prev) => ({
+                              ...prev,
+                              boostPct: Number(e.target.value)
+                            }))
+                          }
+                          className="w-full accent-[#E50914] cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Toggles: Modo Madrugada, Cena Escura, Zoom 21:9 */}
+                      <div className="space-y-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEnhancements((prev) => ({ ...prev, nightMode: !prev.nightMode }))
+                          }
+                          className={`w-full px-3 py-2 rounded-[4px] border flex items-center justify-between text-xs transition-colors cursor-pointer ${
+                            enhancements.nightMode
+                              ? 'bg-[#E50914]/15 border-[#E50914]/50 text-white'
+                              : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 font-semibold">
+                            <Moon className="w-3.5 h-3.5 text-sky-400" />
+                            Modo Madrugada
+                          </span>
+                          <span className="text-[10px] font-bold uppercase">
+                            {enhancements.nightMode ? 'ON' : 'OFF'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEnhancements((prev) => ({ ...prev, darkScene: !prev.darkScene }))
+                          }
+                          className={`w-full px-3 py-2 rounded-[4px] border flex items-center justify-between text-xs transition-colors cursor-pointer ${
+                            enhancements.darkScene
+                              ? 'bg-[#E50914]/15 border-[#E50914]/50 text-white'
+                              : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 font-semibold">
+                            <Sun className="w-3.5 h-3.5 text-amber-400" />
+                            Modo Cena Escura
+                          </span>
+                          <span className="text-[10px] font-bold uppercase">
+                            {enhancements.darkScene ? 'ON' : 'OFF'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEnhancements((prev) => ({ ...prev, zoom219: !prev.zoom219 }))
+                          }
+                          className={`w-full px-3 py-2 rounded-[4px] border flex items-center justify-between text-xs transition-colors cursor-pointer ${
+                            enhancements.zoom219
+                              ? 'bg-[#E50914]/15 border-[#E50914]/50 text-white'
+                              : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 font-semibold">
+                            <Maximize2 className="w-3.5 h-3.5 text-emerald-400" />
+                            Zoom 21:9 (Sem bordas)
+                          </span>
+                          <span className="text-[10px] font-bold uppercase">
+                            {enhancements.zoom219 ? 'ON' : 'OFF'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {/* Velocidade */}
+                      <div className="space-y-1.5">
+                        <span className="text-xs font-semibold text-zinc-200 block">
+                          Velocidade
+                        </span>
+                        <div className="grid grid-cols-5 gap-1">
+                          {[0.75, 1, 1.25, 1.5, 2].map((rate) => (
+                            <button
+                              key={rate}
+                              type="button"
+                              onClick={() =>
+                                setEnhancements((prev) => ({ ...prev, playbackRate: rate }))
+                              }
+                              className={`py-1.5 rounded-[4px] text-[11px] font-bold border transition-colors cursor-pointer ${
+                                enhancements.playbackRate === rate
+                                  ? 'bg-[#E50914] border-[#E50914] text-white'
+                                  : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                              }`}
+                            >
+                              {rate}x
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* PiP */}
+                      <button
+                        type="button"
+                        onClick={handleTriggerPiP}
+                        className="w-full py-2 px-3 rounded-[4px] bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                      >
+                        <PictureInPicture2 className="w-4 h-4" />
+                        Picture-in-Picture (Janela Flutuante)
+                      </button>
+
+                      {!extReady && !isDirectVideo && (
+                        <p className="text-[11px] text-amber-300/90 leading-snug border-t border-white/10 pt-2">
+                          Ative a extensão FudidoFlix Plus para controlar players externos.
+                        </p>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={handleToggleWatchParty}
@@ -851,6 +1558,41 @@ export default function PlayerModal({
             autoPlay
             muted={type === 'channel'}
             playsInline
+            onLoadedMetadata={() => {
+              const v = videoRef.current;
+              if (!v) return;
+              const badge = formatResolutionBadge(v.videoWidth, v.videoHeight);
+              if (badge) setVideoMeta({ width: v.videoWidth, height: v.videoHeight, ...badge });
+              maybeRequestResumeSeek(v);
+              applyDirectEnhancements(enhancements, false);
+            }}
+            onTimeUpdate={() => {
+              const v = videoRef.current;
+              if (!v || !Number.isFinite(v.duration) || v.duration <= 30) return;
+              if (v.duration > 60 && v.duration - v.currentTime <= 30 && v.currentTime > 30) {
+                triggerAutoNextIfEligible();
+              }
+              const now = Date.now();
+              if (now - directLastProgressEmitRef.current >= 15000) {
+                directLastProgressEmitRef.current = now;
+                handleProgressTick({
+                  currentTime: v.currentTime,
+                  duration: v.duration,
+                  reason: 'tick'
+                });
+              }
+            }}
+            onEnded={() => {
+              const v = videoRef.current;
+              if (v && Number.isFinite(v.duration) && v.duration > 30) {
+                handleProgressTick({
+                  currentTime: v.duration,
+                  duration: v.duration,
+                  reason: 'ended'
+                });
+              }
+              triggerAutoNextIfEligible();
+            }}
             onPlay={() => {
               if (!watchPartyOn || !wpSessionIdRef.current || Date.now() < localDirectSuppressUntilRef.current) return;
               const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
@@ -864,6 +1606,14 @@ export default function PlayerModal({
               }).catch(() => {});
             }}
             onPause={() => {
+              const v = videoRef.current;
+              if (v && !v.ended && !v.seeking && Number.isFinite(v.duration) && v.duration > 30) {
+                handleProgressTick({
+                  currentTime: v.currentTime,
+                  duration: v.duration,
+                  reason: 'pause'
+                });
+              }
               if (!watchPartyOn || !wpSessionIdRef.current || Date.now() < localDirectSuppressUntilRef.current) return;
               const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
               wpSeqRef.current = nextSeq;
@@ -906,6 +1656,48 @@ export default function PlayerModal({
             <span className="text-xs font-medium tracking-wider uppercase">
               Conectando ao servidor...
             </span>
+          </div>
+        )}
+
+        {/* Netflix Auto-Next Episode Card */}
+        {autoNextCountdown !== null && nextEpisodeTarget && type === 'tv' && !isTrailer && (
+          <div className="absolute bottom-6 right-5 sm:bottom-10 sm:right-8 z-50 w-72 sm:w-80 bg-[#141417]/95 backdrop-blur-md border border-white/15 rounded-lg shadow-[0_20px_50px_rgba(0,0,0,0.95)] p-4 text-white animate-fade-in">
+            <div className="flex items-center justify-between text-xs text-zinc-400 font-semibold mb-1">
+              <span>Próximo episódio</span>
+              <span className="text-[#E50914] font-extrabold tabular-nums">
+                em {autoNextCountdown}s
+              </span>
+            </div>
+            <p className="text-sm font-bold text-white mb-3">
+              Temporada {nextEpisodeTarget.season} · Episódio{' '}
+              {String(nextEpisodeTarget.episode).padStart(2, '0')}
+            </p>
+            <div className="w-full h-1 bg-white/10 rounded-full overflow-hidden mb-3">
+              <div
+                className="h-full bg-[#E50914] transition-all duration-1000 ease-linear"
+                style={{ width: `${Math.max(0, ((5 - autoNextCountdown) / 5) * 100)}%` }}
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleNextEpisode}
+                className="flex-1 py-2 px-3 rounded-[4px] bg-white hover:bg-white/90 text-black font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 fill-black" />
+                Assistir agora
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  autoNextDismissedRef.current = true;
+                  setAutoNextCountdown(null);
+                }}
+                className="py-2 px-3 rounded-[4px] bg-white/10 hover:bg-white/20 text-zinc-200 font-semibold text-xs border border-white/15 transition-colors cursor-pointer"
+              >
+                Cancelar
+              </button>
+            </div>
           </div>
         )}
       </div>

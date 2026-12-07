@@ -107,7 +107,17 @@ export default function NetflixHoverCard({
   const backdropPath = resolvedItem.backdrop_path || resolvedItem.poster_path;
   const isLandscape = variant === 'landscape';
 
-  const progressWidth = showProgress ? 28 + ((Number(item.id) || 17) % 58) : 0;
+  const computedPct =
+    Number(item.progressPct) > 0
+      ? Number(item.progressPct)
+      : item.currentTime > 0 && item.duration > 0
+      ? Math.round((item.currentTime / item.duration) * 100)
+      : 0;
+  const progressWidth = showProgress && computedPct > 0 ? Math.min(98, Math.max(3, computedPct)) : 0;
+  const remainingMins =
+    item.duration > 0 && item.currentTime >= 0
+      ? Math.max(1, Math.ceil((item.duration - item.currentTime) / 60))
+      : null;
 
   useEffect(() => {
     setIsInList(Storage.isItemInMyList(item.id, itemType));
@@ -406,11 +416,20 @@ export default function NetflixHoverCard({
           </div>
         )}
 
-        {/* Optional Netflix Red Progress Bar */}
-        {showProgress && (
-          <div className="absolute inset-x-0 bottom-0 h-[3px] bg-zinc-700/90 pointer-events-none z-10">
-            <div className="h-full bg-[#E50914]" style={{ width: `${progressWidth}%` }} />
-          </div>
+        {/* Optional Netflix Red Progress Bar + Episode / Remaining Time Label */}
+        {showProgress && progressWidth > 0 && (
+          <>
+            {remainingMins !== null && (
+              <div className="absolute left-1.5 bottom-2 z-10 pointer-events-none px-1.5 py-0.5 rounded-[3px] bg-black/80 border border-white/15 text-[10px] font-semibold text-zinc-100 leading-tight shadow">
+                {itemType === 'tv' && item.season && item.episode
+                  ? `T${item.season}·E${String(item.episode).padStart(2, '0')} • ${remainingMins}m`
+                  : `${remainingMins}m restantes`}
+              </div>
+            )}
+            <div className="absolute inset-x-0 bottom-0 h-[3px] bg-zinc-700/90 pointer-events-none z-10">
+              <div className="h-full bg-[#E50914]" style={{ width: `${progressWidth}%` }} />
+            </div>
+          </>
         )}
 
         {/* Remove button for History / Minha Lista */}

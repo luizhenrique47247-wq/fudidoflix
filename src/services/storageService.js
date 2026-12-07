@@ -6,6 +6,7 @@ const DATA_COLLECTION = 'fudidoflix_data';
 // Chaves do localStorage
 const WATCHED_HISTORY_KEY = 'fudidoFlixWatchedHistory'; 
 const MAX_HISTORY_ITEMS = 20; 
+const MAX_CONTINUE_WATCHING_ITEMS = 12;
 const MY_LIST_KEY = 'fudidoFlixMyList';
 const WATCHED_EPISODES_KEY = 'fudidoFlixWatchedEpisodes';
 const CONTINUE_WATCHING_KEY = 'fudidoFlixContinueWatching'; 
@@ -254,31 +255,30 @@ export function saveToWatchedHistory(itemData) {
     }
 
     const cleanType = normalizeMediaType(itemData.type);
-    const itemPayload = {
-        id: Number(itemData.id),
-        type: cleanType,
-        title: itemData.title || itemData.name,
-        poster_path: itemData.poster_path,
-        backdrop_path: itemData.backdrop_path || '',
-        vote_average: itemData.vote_average ?? null,
-        release_date: itemData.release_date || itemData.first_air_date || '',
-        media_type: cleanType
-    };
+    const numId = Number(itemData.id);
 
     try {
-        let history = getWatchedHistory(); 
-        history = history.filter(item => !(Number(item.id) === itemPayload.id && normalizeMediaType(item.type) === itemPayload.type));
+        let history = getWatchedHistory();
+        const existing = history.find(
+            item => Number(item.id) === numId && normalizeMediaType(item.type) === cleanType
+        );
+        const itemPayload = {
+            ...(existing || {}),
+            id: numId,
+            type: cleanType,
+            title: itemData.title || itemData.name,
+            poster_path: itemData.poster_path,
+            backdrop_path: itemData.backdrop_path || existing?.backdrop_path || '',
+            vote_average: itemData.vote_average ?? existing?.vote_average ?? null,
+            release_date: itemData.release_date || itemData.first_air_date || existing?.release_date || '',
+            media_type: cleanType
+        };
+
+        history = history.filter(item => !(Number(item.id) === numId && normalizeMediaType(item.type) === cleanType));
         history.unshift(itemPayload);
         history = history.slice(0, MAX_HISTORY_ITEMS);
         localStorage.setItem(getScopedKey(WATCHED_HISTORY_KEY), JSON.stringify(history));
         syncToFirestore(getScopedKey(WATCHED_HISTORY_KEY), history);
-
-        let continueWatching = getContinueWatchingList();
-        continueWatching = continueWatching.filter(item => !(Number(item.id) === itemPayload.id && normalizeMediaType(item.type) === itemPayload.type));
-        continueWatching.unshift(itemPayload);
-        continueWatching = continueWatching.slice(0, MAX_HISTORY_ITEMS);
-        localStorage.setItem(getScopedKey(CONTINUE_WATCHING_KEY), JSON.stringify(continueWatching));
-        syncToFirestore(getScopedKey(CONTINUE_WATCHING_KEY), continueWatching);
     } catch (error) {
         console.error("Erro ao salvar histórico:", error);
     }
@@ -291,6 +291,148 @@ export function getContinueWatchingList() {
     } catch (error) {
         console.error("Erro ao ler Lista 'Continuar Assistindo':", error);
         return [];
+    }
+}
+
+export function getPlaybackProgress(id, type, season = null, episode = null) {
+    const numId = Number(id);
+    if (!numId || !type) return null;
+    const cleanType = normalizeMediaType(type);
+    const list = getContinueWatchingList();
+    const entry = list.find(
+        item => Number(item.id) === numId && normalizeMediaType(item.type || item.media_type) === cleanType
+    );
+    if (!entry) return null;
+
+    if (cleanType === 'tv' && season != null && episode != null) {
+        if (Number(entry.season) !== Number(season) || Number(entry.episode) !== Number(episode)) {
+            return null;
+        }
+    }
+    return entry;
+}
+
+export function savePlaybackProgress(payload, options = {}) {
+    const { syncRemote = false, ended = false } = options;
+    if (!payload || !payload.id || !payload.type) {
+        return { status: 'invalid', progressPct: 0 };
+    }
+
+    const numId = Number(payload.id);
+    const cleanType = normalizeMediaType(payload.type);
+    const currentTime = Number(payload.currentTime || 0);
+    const duration = Number(payload.duration || 0);
+
+    if (!numId || !Number.isFinite(currentTime) || !Number.isFinite(duration) || duration <= 30) {
+        return { status: 'invalid', progressPct: 0 };
+    }
+
+    const pct = ended
+        ? 100
+        : Math.min(100, Math.max(0, Math.round((currentTime / duration) * 100)));
+    const isCompleted = ended || pct >= 90;
+    const meetsEntryThreshold =
+        currentTime >= 120 || (duration < 2400 && currentTime >= 30 && pct >= 3);
+
+    try {
+        if (isCompleted) {
+            const nextContinue = getContinueWatchingList().filter(
+                item => !(Number(item.id) === numId && normalizeMediaType(item.type || item.media_type) === cleanType)
+            );
+            localStorage.setItem(getScopedKey(CONTINUE_WATCHING_KEY), JSON.stringify(nextContinue));
+            syncToFirestore(getScopedKey(CONTINUE_WATCHING_KEY), nextContinue);
+            notifyStorageUpdated('ContinueWatching');
+
+            if (cleanType === 'tv' && payload.season && payload.episode) {
+                saveWatchedEpisode({
+                    id: numId,
+                    type: 'tv',
+                    season: Number(payload.season),
+                    episode: Number(payload.episode)
+                });
+            }
+
+            const history = getWatchedHistory().map(item =>
+                Number(item.id) === numId && normalizeMediaType(item.type) === cleanType
+                    ? { ...item, completed: true, progressPct: 100 }
+                    : item
+            );
+            localStorage.setItem(getScopedKey(WATCHED_HISTORY_KEY), JSON.stringify(history));
+            notifyStorageUpdated('WatchedHistory');
+
+            return { status: 'completed', progressPct: 100, syncedRemote: true };
+        }
+
+        if (!meetsEntryThreshold) {
+            return { status: 'below_threshold', progressPct: pct, syncedRemote: false };
+        }
+
+        let continueList = getContinueWatchingList();
+        const existingContinue = continueList.find(
+            item => Number(item.id) === numId && normalizeMediaType(item.type || item.media_type) === cleanType
+        );
+        const existingHistory = getWatchedHistory().find(
+            item => Number(item.id) === numId && normalizeMediaType(item.type) === cleanType
+        );
+        const meta = existingContinue || existingHistory || {};
+
+        const entry = {
+            id: numId,
+            type: cleanType,
+            media_type: cleanType,
+            title: payload.title || meta.title || meta.name || '',
+            poster_path: payload.poster_path || meta.poster_path || '',
+            backdrop_path: payload.backdrop_path || meta.backdrop_path || '',
+            vote_average: payload.vote_average ?? meta.vote_average ?? null,
+            release_date: payload.release_date || meta.release_date || '',
+            currentTime: Math.floor(currentTime),
+            duration: Math.floor(duration),
+            progressPct: pct,
+            season: cleanType === 'tv' ? Number(payload.season || 1) : null,
+            episode: cleanType === 'tv' ? Number(payload.episode || 1) : null,
+            server: payload.server || meta.server || null,
+            updatedAt: Date.now()
+        };
+
+        if (!entry.poster_path || !entry.title) {
+            return { status: 'missing_metadata', progressPct: pct, syncedRemote: false };
+        }
+
+        continueList = continueList.filter(
+            item => !(Number(item.id) === numId && normalizeMediaType(item.type || item.media_type) === cleanType)
+        );
+        continueList.unshift(entry);
+        continueList = continueList.slice(0, MAX_CONTINUE_WATCHING_ITEMS);
+
+        localStorage.setItem(getScopedKey(CONTINUE_WATCHING_KEY), JSON.stringify(continueList));
+        notifyStorageUpdated('ContinueWatching');
+
+        if (syncRemote) {
+            syncToFirestore(getScopedKey(CONTINUE_WATCHING_KEY), continueList);
+        }
+
+        return { status: 'saved', progressPct: pct, syncedRemote: Boolean(syncRemote) };
+    } catch (error) {
+        console.error("Erro ao salvar progresso de reprodução:", error);
+        return { status: 'error', progressPct: pct, syncedRemote: false };
+    }
+}
+
+export function removeOnlyFromContinueWatching(id, type = null) {
+    const numId = Number(id);
+    if (!numId) return;
+    const cleanType = type ? normalizeMediaType(type) : null;
+
+    const matchPredicate = (item) =>
+        !(Number(item.id) === numId && (!cleanType || normalizeMediaType(item.type || item.media_type) === cleanType));
+
+    try {
+        const continueList = getContinueWatchingList().filter(matchPredicate);
+        localStorage.setItem(getScopedKey(CONTINUE_WATCHING_KEY), JSON.stringify(continueList));
+        syncToFirestore(getScopedKey(CONTINUE_WATCHING_KEY), continueList);
+        notifyStorageUpdated('ContinueWatching');
+    } catch (error) {
+        console.error(`Erro ao remover item ${id} de Continuar Assistindo:`, error);
     }
 }
 

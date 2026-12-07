@@ -323,6 +323,14 @@ const state = {
   selectedCamId: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_cam_id')) || '',
   selectedSpeakerId: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_speaker_id')) || '',
 
+  // Extensão Plus: Audio Ducking e Anti-Sleep
+  extReady: Boolean(typeof document !== 'undefined' && document.documentElement.dataset.fudidoFlixSyncExt),
+  audioDucking: IS_LOOPBACK_TEST ? true : localStorage.getItem('cinema_audio_ducking') !== 'false',
+  remoteSpeakingDc: false,
+  remoteSpeakingAudio: false,
+  remoteSpeechAnalyserStop: null,
+  duckingActive: false,
+
   // Media streams
   localMicStream: null,
   localCamStream: null,
@@ -427,6 +435,8 @@ const el = {
   ambientBackdropImg: $('ambientBackdropImg'),
   audioUnlockBanner: $('audioUnlockBanner'),
   unlockAudioBtn: $('unlockAudioBtn'),
+  antiSleepBadge: $('antiSleepBadge'),
+  duckingToggleBtn: $('duckingToggleBtn'),
   signalingDot: $('signalingDot'),
   rtcStatusPill: $('rtcStatusPill'),
   rtcDot: $('rtcDot'),
@@ -732,6 +742,114 @@ function unlockAllAudio() {
   safePlayAudio(el.remoteMicAudio);
   safePlayAudio(el.remoteScreenAudio);
   showToast('🔊 Áudio da sessão ativado!');
+}
+
+function postToExt(payload) {
+  window.postMessage({ source: 'FF_SYNC_APP', ...payload }, '*');
+}
+
+function syncCallStateToExtension() {
+  postToExt({
+    type: 'FF_CINE_CALL_STATE',
+    inCall: Boolean(state.inCall),
+    isScreenSharing: Boolean(state.isScreenSharing),
+    duckingEnabled: Boolean(state.audioDucking)
+  });
+  if (el.antiSleepBadge) {
+    el.antiSleepBadge.style.display = state.inCall && state.extReady ? 'inline-flex' : 'none';
+  }
+  if (el.duckingToggleBtn) {
+    el.duckingToggleBtn.style.display = state.inCall ? 'inline-flex' : 'none';
+    el.duckingToggleBtn.classList.toggle('active', Boolean(state.audioDucking));
+  }
+}
+
+function attachRemoteSpeechMonitor(stream) {
+  if (state.remoteSpeechAnalyserStop) {
+    state.remoteSpeechAnalyserStop();
+    state.remoteSpeechAnalyserStop = null;
+  }
+  if (!stream || !stream.getAudioTracks().length) {
+    state.remoteSpeakingAudio = false;
+    updatePartnerSpeakingState();
+    return;
+  }
+  try {
+    const ctx = getAudioCtx();
+    if (!ctx) return;
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    src.connect(analyser);
+    const buf = new Uint8Array(analyser.frequencyBinCount);
+    let speaking = false;
+    let silenceTimer = null;
+
+    const timer = setInterval(() => {
+      if (!state.inCall || state.isDeafened) {
+        if (speaking) {
+          speaking = false;
+          state.remoteSpeakingAudio = false;
+          updatePartnerSpeakingState();
+        }
+        return;
+      }
+      analyser.getByteFrequencyData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i];
+      const avg = sum / buf.length;
+      if (avg > 10) {
+        if (silenceTimer) {
+          clearTimeout(silenceTimer);
+          silenceTimer = null;
+        }
+        if (!speaking) {
+          speaking = true;
+          state.remoteSpeakingAudio = true;
+          updatePartnerSpeakingState();
+        }
+      } else if (speaking && !silenceTimer) {
+        silenceTimer = setTimeout(() => {
+          speaking = false;
+          silenceTimer = null;
+          state.remoteSpeakingAudio = false;
+          updatePartnerSpeakingState();
+        }, 450);
+      }
+    }, 100);
+
+    state.remoteSpeechAnalyserStop = () => {
+      clearInterval(timer);
+      if (silenceTimer) clearTimeout(silenceTimer);
+      try {
+        src.disconnect();
+        analyser.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+  } catch {
+    // Fallback remains DataChannel speaking events
+  }
+}
+
+function updatePartnerSpeakingState() {
+  const speaking =
+    state.inCall && !state.isDeafened && Boolean(state.remoteSpeakingDc || state.remoteSpeakingAudio);
+  if (el.remoteCamSlot) {
+    el.remoteCamSlot.classList.toggle('speaking', speaking);
+  }
+  const shouldDuck = Boolean(speaking && state.audioDucking);
+  if (shouldDuck !== state.duckingActive) {
+    state.duckingActive = shouldDuck;
+    postToExt({
+      type: 'FF_CALL_SPEAKING',
+      speaking: shouldDuck,
+      duckingEnabled: state.audioDucking,
+      factor: 0.35
+    });
+    applyAudioVolumes();
+  }
 }
 
 function attachStreamToVideo(videoEl, stream) {
@@ -1150,7 +1268,9 @@ function updateProfileVisuals() {
 }
 
 function applyAudioVolumes() {
-  const movieVol = Math.max(0, Math.min(1, state.movieVolume / 100));
+  const baseMovieVol = Math.max(0, Math.min(1, state.movieVolume / 100));
+  const duckFactor = state.duckingActive ? 0.35 : 1;
+  const movieVol = Math.max(0, Math.min(1, baseMovieVol * duckFactor));
   if (el.movieVolPct) el.movieVolPct.textContent = `${state.movieVolume}%`;
   if (el.movieVolumeSlider) el.movieVolumeSlider.value = String(state.movieVolume);
 
@@ -1216,13 +1336,22 @@ function applyRemoteMediaRender() {
       const micStream = new MediaStream([state.remoteTracks.mic]);
       el.remoteMicAudio.srcObject = micStream;
       ensureVoiceBoostGraph(micStream);
+      attachRemoteSpeechMonitor(micStream);
       applyAudioVolumes();
       safePlayAudio(el.remoteMicAudio);
     } else if (el.remoteMicAudio.paused) {
       safePlayAudio(el.remoteMicAudio);
     }
-  } else if (el.remoteMicAudio && el.remoteMicAudio.srcObject) {
-    el.remoteMicAudio.srcObject = null;
+  } else {
+    if (state.remoteSpeechAnalyserStop) {
+      state.remoteSpeechAnalyserStop();
+      state.remoteSpeechAnalyserStop = null;
+    }
+    state.remoteSpeakingAudio = false;
+    updatePartnerSpeakingState();
+    if (el.remoteMicAudio && el.remoteMicAudio.srcObject) {
+      el.remoteMicAudio.srcObject = null;
+    }
   }
 
   // 2. Câmera do parceiro (callPc video) -> SEMPRE em #remoteCamVideo
@@ -1447,9 +1576,8 @@ function setupDataChannel(dc) {
     } else if (msg.type === 'state' && msg.payload) {
       handleRemoteStateUpdate(msg.payload);
     } else if (msg.type === 'speaking') {
-      if (el.remoteCamSlot) {
-        el.remoteCamSlot.classList.toggle('speaking', Boolean(msg.payload?.speaking));
-      }
+      state.remoteSpeakingDc = Boolean(msg.payload?.speaking);
+      updatePartnerSpeakingState();
     } else if (msg.type === 'alarm') {
       if (msg.payload?.action === 'wake') {
         playAlarmSound();
@@ -1551,6 +1679,14 @@ function closeCallPeerConnection() {
   state.callSignalingChain = Promise.resolve();
   state.lastRttMs = null;
   state.lastRouteType = '—';
+
+  if (state.remoteSpeechAnalyserStop) {
+    state.remoteSpeechAnalyserStop();
+    state.remoteSpeechAnalyserStop = null;
+  }
+  state.remoteSpeakingDc = false;
+  state.remoteSpeakingAudio = false;
+  updatePartnerSpeakingState();
 
   if (el.remoteMicAudio) el.remoteMicAudio.srcObject = null;
   if (el.remoteCamVideo) el.remoteCamVideo.srcObject = null;
@@ -2783,6 +2919,17 @@ function stopPrecheckMic() {
     state.micAnalyserStop();
     state.micAnalyserStop = null;
   }
+  if (state.remoteSpeechAnalyserStop) {
+    state.remoteSpeechAnalyserStop();
+    state.remoteSpeechAnalyserStop = null;
+  }
+  state.remoteSpeakingDc = false;
+  state.remoteSpeakingAudio = false;
+  if (el.localTabMonitorAudio) {
+    el.localTabMonitorAudio.pause();
+    el.localTabMonitorAudio.srcObject = null;
+  }
+  state.screenCaptureSource = null;
   if (state.precheckStream) {
     stopSyntheticHelper(state.precheckStream);
     state.precheckStream.getTracks().forEach((t) => t.stop());
@@ -2859,6 +3006,7 @@ async function enterCall() {
 
     subscribeScreenSignaling();
     await writeMyPresence();
+    syncCallStateToExtension();
 
     if (state.remotePeerId) {
       startCallWithPartner(state.remotePeerId);
@@ -2894,6 +3042,12 @@ async function leaveCall() {
     state.micAnalyserStop();
     state.micAnalyserStop = null;
   }
+  if (state.remoteSpeechAnalyserStop) {
+    state.remoteSpeechAnalyserStop();
+    state.remoteSpeechAnalyserStop = null;
+  }
+  state.remoteSpeakingDc = false;
+  state.remoteSpeakingAudio = false;
   if (state.voiceBoostSource) {
     try { state.voiceBoostSource.disconnect(); } catch {}
     state.voiceBoostSource = null;
@@ -2936,6 +3090,8 @@ async function leaveCall() {
   state.isScreenSharing = false;
   state.hasScreenAudio = false;
   state.isDeafened = false;
+  updatePartnerSpeakingState();
+  syncCallStateToExtension();
 
   try {
     const prevRole = state.callRole;
@@ -3020,6 +3176,7 @@ async function toggleMute() {
 function toggleDeafen() {
   state.isDeafened = !state.isDeafened;
   el.toggleDeafenBtn.classList.toggle('muted', state.isDeafened);
+  updatePartnerSpeakingState();
   applyAudioVolumes();
   playSfx(state.isDeafened ? 'mute' : 'unmute');
 
@@ -3109,6 +3266,61 @@ async function toggleCamera() {
   updateDiagnosticsUI();
 }
 
+async function attachAndBroadcastScreenStream(newStream) {
+  if (!state.inCall || !newStream) return;
+
+  if (state.isVirtualBrowserActive) {
+    unmountVirtualBrowser(true);
+  }
+
+  const vidTrack = newStream.getVideoTracks()[0] || null;
+  const audTrack = newStream.getAudioTracks()[0] || null;
+  if (!vidTrack) throw new Error('Track de vídeo da tela não disponível.');
+
+  if ('contentHint' in vidTrack) vidTrack.contentHint = 'detail';
+  if (audTrack && 'contentHint' in audTrack) audTrack.contentHint = 'music';
+
+  if (state.localScreenStream) {
+    stopSyntheticHelper(state.localScreenStream);
+    state.localScreenStream.getTracks().forEach((t) => t.stop());
+  }
+
+  state.localScreenStream = newStream;
+  state.isScreenSharing = true;
+  state.hasScreenAudio = Boolean(audTrack);
+  state.screenRetryCount = 0;
+
+  console.info('[CineAmor] Tela capturada:', {
+    hasVideo: Boolean(vidTrack),
+    hasAudio: Boolean(audTrack),
+    audioLabel: audTrack?.label || null
+  });
+
+  el.toggleScreenBtn.classList.add('active');
+  el.screenBtnLabel.textContent = 'Parar Tela';
+
+  vidTrack.onended = () => {
+    if (state.isScreenSharing && state.localScreenStream === newStream) {
+      stopScreenShare(true);
+    }
+  };
+
+  playSfx('screen_on');
+  applyRemoteMediaRender();
+  syncStateToPartner();
+  syncCallStateToExtension();
+
+  if (state.remotePeerId) {
+    await startScreenBroadcastToViewer(state.remotePeerId);
+  }
+
+  if (state.hasScreenAudio) {
+    showToast('🎬 Tela transmitida com áudio estéreo de cinema!');
+  } else {
+    showToast('💡 Tela transmitida sem som. Para som do filme, escolha uma Guia do Chrome ou marque "Compartilhar áudio".');
+  }
+}
+
 async function startScreenShare() {
   if (!state.inCall) return;
 
@@ -3118,51 +3330,7 @@ async function startScreenShare() {
 
   try {
     const newStream = await acquireScreenStream();
-    const vidTrack = newStream.getVideoTracks()[0] || null;
-    const audTrack = newStream.getAudioTracks()[0] || null;
-    if (!vidTrack) throw new Error('Track de vídeo da tela não disponível.');
-
-    if ('contentHint' in vidTrack) vidTrack.contentHint = 'detail';
-    if (audTrack && 'contentHint' in audTrack) audTrack.contentHint = 'music';
-
-    if (state.localScreenStream) {
-      stopSyntheticHelper(state.localScreenStream);
-      state.localScreenStream.getTracks().forEach((t) => t.stop());
-    }
-
-    state.localScreenStream = newStream;
-    state.isScreenSharing = true;
-    state.hasScreenAudio = Boolean(audTrack);
-    state.screenRetryCount = 0;
-
-    console.info('[CineAmor] Tela capturada:', {
-      hasVideo: Boolean(vidTrack),
-      hasAudio: Boolean(audTrack),
-      audioLabel: audTrack?.label || null
-    });
-
-    el.toggleScreenBtn.classList.add('active');
-    el.screenBtnLabel.textContent = 'Parar Tela';
-
-    vidTrack.onended = () => {
-      if (state.isScreenSharing && state.localScreenStream === newStream) {
-        stopScreenShare(true);
-      }
-    };
-
-    playSfx('screen_on');
-    applyRemoteMediaRender();
-    syncStateToPartner();
-
-    if (state.remotePeerId) {
-      await startScreenBroadcastToViewer(state.remotePeerId);
-    }
-
-    if (state.hasScreenAudio) {
-      showToast('🎬 Tela transmitida com áudio estéreo de cinema!');
-    } else {
-      showToast('💡 Tela transmitida sem som. Para som do filme, escolha uma Guia do Chrome ou marque "Compartilhar áudio".');
-    }
+    await attachAndBroadcastScreenStream(newStream);
   } catch (err) {
     if (err?.name === 'AbortError' || err?.name === 'NotAllowedError') {
       showToast('Transmissão cancelada ou permissão negada.');
@@ -3194,6 +3362,7 @@ async function stopScreenShare(clearRemoteDoc = true) {
 
   applyRemoteMediaRender();
   syncStateToPartner();
+  syncCallStateToExtension();
 
   if (clearRemoteDoc && wasBroadcaster) {
     await transport
@@ -3588,6 +3757,38 @@ function init() {
     el.projectionChoiceModal.style.display = 'none';
     startScreenShare();
   });
+
+  if (el.duckingToggleBtn) {
+    el.duckingToggleBtn.addEventListener('click', () => {
+      state.audioDucking = !state.audioDucking;
+      if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_audio_ducking', String(state.audioDucking));
+      syncCallStateToExtension();
+      updatePartnerSpeakingState();
+      showToast(
+        state.audioDucking
+          ? '🔉 Audio Ducking ativado (abaixa o filme quando seu amor fala)'
+          : 'Audio Ducking pausado'
+      );
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data || event.data.source !== 'FF_SYNC_EXT') return;
+    const msg = event.data;
+
+    if (msg.type === 'FF_EXT_READY') {
+      state.extReady = true;
+      syncCallStateToExtension();
+    } else if (msg.type === 'FF_SET_DUCKING') {
+      state.audioDucking = Boolean(msg.enabled);
+      if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_audio_ducking', String(state.audioDucking));
+      syncCallStateToExtension();
+      updatePartnerSpeakingState();
+    }
+  });
+
+  postToExt({ type: 'FF_EXT_PING' });
+  syncCallStateToExtension();
   el.chooseVirtualBrowserCard.addEventListener('click', async () => {
     el.projectionChoiceModal.style.display = 'none';
     const savedUrl = localStorage.getItem('hyperbeam_embed_url') || '';

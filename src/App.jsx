@@ -472,12 +472,15 @@ export default function App() {
   const handleMediaSelection = (id, type, mode = 'info', data = null) => {
     const cleanType = type === 'anime' ? 'tv' : type;
     if (mode === 'play') {
+      const saved = Storage.getPlaybackProgress(id, cleanType);
       handlePlayMedia(
         id,
         cleanType,
-        cleanType === 'tv' ? 1 : null,
-        cleanType === 'tv' ? 1 : null,
-        data
+        cleanType === 'tv' ? Number(data?.season || saved?.season || 1) : null,
+        cleanType === 'tv' ? Number(data?.episode || saved?.episode || 1) : null,
+        data,
+        null,
+        { initialServer: data?.server || saved?.server || null }
       );
     } else {
       setDetailsMedia({ id, type: cleanType });

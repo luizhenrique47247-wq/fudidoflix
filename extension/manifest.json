@@ -1,10 +1,14 @@
 {
   "manifest_version": 3,
-  "name": "FudidoFlix Sync — Assistir Juntos",
-  "version": "1.0.0",
-  "description": "Sincroniza Play, Pause e tempo do filme nos players do FudidoFlix entre vocês dois em tempo real.",
+  "name": "FudidoFlix Plus — Sync, Progresso & Cine Amor",
+  "version": "1.2.0",
+  "description": "Sincroniza Watch Party, salva progresso real, habilita Auto-Next, bloqueia pop-ups nos embeds e ativa Audio Ducking e Anti-Sleep no Cine Amor.",
   "permissions": ["tabs"],
   "host_permissions": ["<all_urls>"],
+  "action": {
+    "default_title": "FudidoFlix Plus — Sync & Cine Amor",
+    "default_popup": "popup.html"
+  },
   "background": {
     "service_worker": "background.js"
   },

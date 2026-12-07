@@ -1,17 +1,15 @@
-FudidoFlix Sync — Extensão Assistir Juntos (Uso Pessoal)
-=======================================================
+FudidoFlix Plus — Extensão v1.2.0 (Uso Pessoal)
+=================================================
 
-Como instalar no Google Chrome (você e seu par — leva 10 segundos):
+Recursos incluídos:
+- Assistir Juntos (Watch Party): sincroniza Play, Pause e tempo nos embeds.
+- Continuar Assistindo + Auto-Next: salva minuto real e avança séries automaticamente.
+- Bloqueador Cirúrgico de Pop-ups: fecha janelas/popunders abertas pelos players.
+- Selo de Resolução + Painel Ajustes: Boost de volume, Modo Madrugada, Cena Escura, Zoom 21:9, Velocidade e PiP.
+- Cine Amor: Audio Ducking automático e Anti-Sleep enquanto a call estiver conectada.
 
-1. Abra uma nova aba no Chrome e digite:
-   chrome://extensions
-
-2. No canto superior direito, ative a chavinha:
-   "Modo do desenvolvedor"
-
-3. Clique em "Carregar sem compactação" no canto superior esquerdo
-   e selecione ESTA pasta ("extension") dentro do projeto.
-
-Pronto! Agora, ao abrir um filme no FudidoFlix e ligar o botão
-"Assistir Juntos", Play, Pause e o minuto do filme sincronizam
-automaticamente dentro de qualquer servidor do player.
+Como instalar ou atualizar no Google Chrome:
+1. Abra chrome://extensions
+2. Ative "Modo do desenvolvedor" no canto superior direito.
+3. Clique em "Carregar sem compactação" e selecione ESTA pasta ("extension"),
+   ou clique em Atualizar (↻) se já estiver carregada.

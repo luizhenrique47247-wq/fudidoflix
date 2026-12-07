@@ -22,7 +22,7 @@ export default function Home({ onSelectMedia, heroPaused = false }) {
         }
 
         const fetchedRows = {};
-        fetchedRows['Últimos Assistidos'] = Storage.getWatchedHistory();
+        fetchedRows['Continuar Assistindo'] = Storage.getContinueWatchingList();
 
         const apiCategories = categories.default.filter((cat) => cat.endpoint !== 'localstorage');
         const results = await Promise.all(apiCategories.map((cat) => fetchTMDB(cat.endpoint)));
@@ -42,10 +42,11 @@ export default function Home({ onSelectMedia, heroPaused = false }) {
     loadHomeData();
 
     const handleStorageUpdate = (e) => {
-      if (!e.detail?.key || e.detail.key.includes('WatchedHistory')) {
+      const key = e.detail?.key || '';
+      if (!key || key.includes('ContinueWatching') || key.includes('WatchedHistory')) {
         setRowsData((prev) => ({
           ...prev,
-          'Últimos Assistidos': Storage.getWatchedHistory()
+          'Continuar Assistindo': Storage.getContinueWatchingList()
         }));
       }
     };
@@ -91,13 +92,17 @@ export default function Home({ onSelectMedia, heroPaused = false }) {
               onClickItem={handleCarouselItem}
             />
 
-            {/* "Últimos Assistidos" with Netflix red progress bars */}
-            {rowsData['Últimos Assistidos']?.length > 0 && (
+            {/* "Continuar assistindo" with real Netflix red progress bars */}
+            {rowsData['Continuar Assistindo']?.length > 0 && (
               <MediaCarousel
                 title="Continuar assistindo"
                 variant="portrait"
                 showProgress={true}
-                items={rowsData['Últimos Assistidos']}
+                showRemoveButton={true}
+                onRemove={(item) =>
+                  Storage.removeOnlyFromContinueWatching(item.id, item.type || item.media_type)
+                }
+                items={rowsData['Continuar Assistindo']}
                 onClickItem={handleCarouselItem}
               />
             )}

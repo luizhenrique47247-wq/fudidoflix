@@ -9,6 +9,8 @@ export default function MediaCarousel({
   isTop10 = false,
   variant,
   showProgress = false,
+  showRemoveButton = false,
+  onRemove = null,
   type
 }) {
   const containerRef = useRef(null);
@@ -181,6 +183,8 @@ export default function MediaCarousel({
                   type={itemType}
                   variant={resolvedVariant}
                   showProgress={showProgress}
+                  showRemoveButton={showRemoveButton}
+                  onRemove={onRemove}
                   onClickItem={onClickItem}
                 />
               </div>

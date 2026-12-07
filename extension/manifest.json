@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "FudidoFlix Sync — Assistir Juntos",
+  "version": "1.0.0",
+  "description": "Sincroniza Play, Pause e tempo do filme nos players do FudidoFlix entre vocês dois em tempo real.",
+  "permissions": ["tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://fudido-flix.web.app/*",
+        "https://fudido-flix.firebaseapp.com/*",
+        "http://localhost:5173/*",
+        "http://127.0.0.1:5173/*"
+      ],
+      "js": ["bridge.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["iframe-hook.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

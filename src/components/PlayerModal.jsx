@@ -1,9 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ArrowLeft, X, ListVideo, SkipForward, Loader2, Eye, Server } from 'lucide-react';
+import { ArrowLeft, X, ListVideo, SkipForward, Loader2, Eye, Server, Heart, Zap } from 'lucide-react';
 import { fetchTMDB, IMG_POSTER_URL } from '../services/api';
 import * as Storage from '../services/storageService';
 import NetflixDropdown from './NetflixDropdown';
 import { showToast } from './ToastContainer';
+import {
+  getWatchPartyClientId,
+  startOrUpdateWatchParty,
+  updateWatchPartyMedia,
+  publishWatchPartyPlayback,
+  stopWatchParty
+} from '../services/watchPartyService';
 
 function getSeriesSlug(itemData) {
   if (!itemData) return '';
@@ -63,13 +70,19 @@ export default function PlayerModal({
   resolvedStreamUrl,
   isTrailer,
   trailerKey,
+  initialServer = null,
+  initialWatchParty = false,
+  watchPartySession = null,
+  activeProfileName = 'Meu amor',
   onClose,
   onPlayerClose
 }) {
   const type = rawType === 'anime' ? 'tv' : rawType;
   const normalizedInitialSeason = Number(initialSeason) || 1;
   const normalizedInitialEpisode = Number(initialEpisode) || 1;
-  const [server, setServer] = useState(type === 'movie' ? 'viewplayer' : 'autoembed');
+  const [server, setServer] = useState(
+    initialServer || (type === 'movie' ? 'viewplayer' : 'autoembed')
+  );
   const [fetchedItemData, setFetchedItemData] = useState(null);
 
   const initialImdb =
@@ -96,6 +109,31 @@ export default function PlayerModal({
   const hudTimerRef = useRef(null);
   const videoRef = useRef(null);
 
+  // Watch Party ("Assistir Juntos") + Extensão Chrome Bridge
+  const myWpClientId = getWatchPartyClientId();
+  const [watchPartyOn, setWatchPartyOn] = useState(Boolean(initialWatchParty && !isTrailer));
+  const [extReady, setExtReady] = useState(() =>
+    Boolean(typeof document !== 'undefined' && document.documentElement.dataset.fudidoFlixSyncExt)
+  );
+  const [extVideoConnected, setExtVideoConnected] = useState(false);
+  const watchPartyOnRef = useRef(watchPartyOn);
+  const wpSessionIdRef = useRef(
+    initialWatchParty && watchPartySession?.sessionId ? watchPartySession.sessionId : null
+  );
+  const wpSeqRef = useRef(
+    initialWatchParty && watchPartySession?.seq ? Number(watchPartySession.seq) : 0
+  );
+  const lastHandledSeqRef = useRef(
+    initialWatchParty && watchPartySession?.seq ? Number(watchPartySession.seq) : 0
+  );
+  const wpConfirmedActiveRef = useRef(Boolean(initialWatchParty && watchPartySession?.active));
+  const lastRemotePausedRef = useRef(watchPartySession?.paused ?? null);
+  const localDirectSuppressUntilRef = useRef(0);
+
+  useEffect(() => {
+    watchPartyOnRef.current = watchPartyOn;
+  }, [watchPartyOn]);
+
   const revealHud = () => {
     setHudVisible(true);
     if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
@@ -112,6 +150,71 @@ export default function PlayerModal({
       if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
     };
   }, [serverMenuOpen, epListOpen, playerUrl]);
+
+  useEffect(() => {
+    setExtVideoConnected(false);
+  }, [playerUrl]);
+
+  // Bridge <-> Extensão Chrome (Assistir Juntos)
+  useEffect(() => {
+    if (isTrailer) return;
+
+    const handleExtMessage = (event) => {
+      if (event.source !== window || !event.data || event.data.source !== 'FF_SYNC_EXT') return;
+      const msg = event.data;
+
+      if (msg.type === 'FF_EXT_READY') {
+        setExtReady(true);
+        if (watchPartyOnRef.current) {
+          window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: true }, '*');
+        }
+      } else if (msg.type === 'FF_IFRAME_VIDEO_FOUND') {
+        setExtVideoConnected(true);
+      } else if (msg.type === 'FF_AUTOPLAY_BLOCKED') {
+        showToast('Clique 1 vez dentro do player para liberar o Play automático!', 'info');
+      } else if (msg.type === 'FF_LOCAL_VIDEO_EVENT') {
+        if (!watchPartyOnRef.current || !wpSessionIdRef.current) return;
+        const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
+        wpSeqRef.current = nextSeq;
+        publishWatchPartyPlayback({
+          sessionId: wpSessionIdRef.current,
+          paused: Boolean(msg.paused),
+          currentTime: Number(msg.currentTime || 0),
+          seq: nextSeq,
+          forceSeek: msg.eventType === 'seeked'
+        }).catch(() => {});
+      } else if (msg.type === 'FF_STATE_REPLY') {
+        if (!watchPartyOnRef.current || !wpSessionIdRef.current) return;
+        const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
+        wpSeqRef.current = nextSeq;
+        publishWatchPartyPlayback({
+          sessionId: wpSessionIdRef.current,
+          paused: Boolean(msg.paused),
+          currentTime: Number(msg.currentTime || 0),
+          seq: nextSeq,
+          forceSeek: true
+        })
+          .then(() => showToast('Tempo sincronizado com seu amor!', 'info'))
+          .catch(() => {});
+      }
+    };
+
+    window.addEventListener('message', handleExtMessage);
+    window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_EXT_PING' }, '*');
+
+    return () => {
+      window.removeEventListener('message', handleExtMessage);
+      window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: false }, '*');
+    };
+  }, [isTrailer]);
+
+  useEffect(() => {
+    if (isTrailer) return;
+    window.postMessage(
+      { source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: Boolean(watchPartyOn) },
+      '*'
+    );
+  }, [watchPartyOn, isTrailer, playerUrl]);
 
   // Resolve IMDb ID if missing (prevents iframe double-reload flicker on ViewPlayer/VidSrc/MultiEmbed/2Embed)
   useEffect(() => {
@@ -303,12 +406,230 @@ export default function PlayerModal({
     video.play().catch((err) => console.log('Direct video autoplay blocked:', err));
   }, [playerUrl, currentSeason, currentEpisode, resolvedStreamUrl, initialSeason, initialEpisode]);
 
+  const isDirectVideo = Boolean(
+    type === 'channel' ||
+      (resolvedStreamUrl &&
+        currentSeason === (initialSeason || 1) &&
+        currentEpisode === (initialEpisode || 1))
+  );
+
+  // Recebe eventos remotos da Watch Party (Firestore -> Extensão / Player)
+  useEffect(() => {
+    if (!watchPartyOn || isTrailer) return;
+
+    if (!watchPartySession || !watchPartySession.active) {
+      if (wpConfirmedActiveRef.current) {
+        wpConfirmedActiveRef.current = false;
+        wpSessionIdRef.current = null;
+        setWatchPartyOn(false);
+        showToast('Modo Assistir Juntos encerrado.', 'info');
+      }
+      return;
+    }
+
+    wpConfirmedActiveRef.current = true;
+
+    if (!wpSessionIdRef.current || watchPartySession.sessionId !== wpSessionIdRef.current) {
+      if (
+        String(watchPartySession.mediaId) === String(id) &&
+        watchPartySession.mediaType === type
+      ) {
+        wpSessionIdRef.current = watchPartySession.sessionId;
+      }
+    }
+
+    if (watchPartySession.updatedBy === myWpClientId) return;
+
+    const incomingSeq = Number(watchPartySession.seq || 0);
+    if (incomingSeq <= lastHandledSeqRef.current) return;
+    lastHandledSeqRef.current = incomingSeq;
+    wpSeqRef.current = Math.max(wpSeqRef.current, incomingSeq);
+
+    if (watchPartySession.server && watchPartySession.server !== server) {
+      setServer(watchPartySession.server);
+    }
+
+    if (
+      type === 'tv' &&
+      (Number(watchPartySession.season) !== currentSeason ||
+        Number(watchPartySession.episode) !== currentEpisode)
+    ) {
+      const nextS = Number(watchPartySession.season) || 1;
+      const nextE = Number(watchPartySession.episode) || 1;
+      setCurrentSeason(nextS);
+      setSelectedEpListSeason(nextS);
+      setCurrentEpisode(nextE);
+      showToast(`Episódio sincronizado: T${nextS} · E${String(nextE).padStart(2, '0')}`, 'info');
+      return;
+    }
+
+    window.postMessage(
+      {
+        source: 'FF_SYNC_APP',
+        type: 'FF_APPLY_REMOTE',
+        paused: Boolean(watchPartySession.paused),
+        currentTime: Number(watchPartySession.currentTime || 0),
+        updatedAt: Number(watchPartySession.updatedAt || Date.now()),
+        forceSeek: Boolean(watchPartySession.forceSeek)
+      },
+      '*'
+    );
+
+    if (isDirectVideo && videoRef.current) {
+      const v = videoRef.current;
+      localDirectSuppressUntilRef.current = Date.now() + 900;
+      let target = Number(watchPartySession.currentTime || 0);
+      if (!watchPartySession.paused && watchPartySession.updatedAt) {
+        target += Math.max(0, Math.min(8, (Date.now() - watchPartySession.updatedAt) / 1000));
+      }
+      if (
+        Number.isFinite(target) &&
+        target >= 0 &&
+        (watchPartySession.forceSeek || Math.abs(v.currentTime - target) > 1.6)
+      ) {
+        try {
+          v.currentTime = target;
+        } catch {
+          // Ignore seek before load
+        }
+      }
+      if (watchPartySession.paused) {
+        if (!v.paused) v.pause();
+      } else if (v.paused) {
+        v.play().catch(() =>
+          showToast('Clique 1 vez no vídeo para liberar o Play automático!', 'info')
+        );
+      }
+    }
+
+    const pausedChanged = lastRemotePausedRef.current !== Boolean(watchPartySession.paused);
+    lastRemotePausedRef.current = Boolean(watchPartySession.paused);
+    if (pausedChanged) {
+      showToast(watchPartySession.paused ? '⏸️ Pausado pelo seu amor' : '▶️ Play pelo seu amor', 'info');
+    } else if (watchPartySession.forceSeek) {
+      showToast('⚡ Tempo sincronizado pelo seu amor', 'info');
+    }
+  }, [
+    watchPartyOn,
+    watchPartySession,
+    isTrailer,
+    id,
+    type,
+    server,
+    currentSeason,
+    currentEpisode,
+    myWpClientId,
+    isDirectVideo
+  ]);
+
+  const broadcastMediaChange = (nextSeason, nextEpisode, nextServer) => {
+    if (!watchPartyOn || !wpSessionIdRef.current) return;
+    const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
+    wpSeqRef.current = nextSeq;
+    updateWatchPartyMedia({
+      sessionId: wpSessionIdRef.current,
+      season: nextSeason,
+      episode: nextEpisode,
+      server: nextServer,
+      seq: nextSeq,
+      hostName: activeProfileName
+    }).catch(() => {});
+  };
+
+  const handleToggleWatchParty = async () => {
+    if (watchPartyOn) {
+      const sid = wpSessionIdRef.current;
+      wpConfirmedActiveRef.current = false;
+      wpSessionIdRef.current = null;
+      setWatchPartyOn(false);
+      setExtVideoConnected(false);
+      if (sid && watchPartySession?.active) {
+        stopWatchParty(sid).catch(() => {});
+      }
+      showToast('Assistir Juntos desligado.', 'info');
+      return;
+    }
+
+    const joinExisting =
+      watchPartySession?.active &&
+      String(watchPartySession.mediaId) === String(id) &&
+      watchPartySession.mediaType === type;
+
+    if (joinExisting) {
+      wpSessionIdRef.current = watchPartySession.sessionId;
+      wpSeqRef.current = Number(watchPartySession.seq || 1);
+      lastHandledSeqRef.current = Number(watchPartySession.seq || 0);
+      wpConfirmedActiveRef.current = true;
+      setWatchPartyOn(true);
+      showToast('❤️ Conectado na sessão do seu amor!', 'success');
+      return;
+    }
+
+    const newSid = `wp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    wpSessionIdRef.current = newSid;
+    wpSeqRef.current = 1;
+    lastHandledSeqRef.current = 1;
+    wpConfirmedActiveRef.current = false;
+    setWatchPartyOn(true);
+
+    try {
+      await startOrUpdateWatchParty({
+        sessionId: newSid,
+        mediaId: id,
+        mediaType: type,
+        title: mediaTitle,
+        posterPath: effectiveItemData?.poster_path || '',
+        season: currentSeason,
+        episode: currentEpisode,
+        server,
+        hostName: activeProfileName,
+        resolvedStreamUrl: resolvedStreamUrl || null
+      });
+      if (!extReady && !isDirectVideo) {
+        showToast(
+          'Assistir Juntos ligado! Para sincronizar Play/Pause dentro do player, ative a extensão em chrome://extensions.',
+          'info'
+        );
+      } else {
+        showToast('❤️ Assistir Juntos ativado! Convite enviado.', 'success');
+      }
+    } catch {
+      showToast('Erro ao iniciar Assistir Juntos.', 'error');
+    }
+  };
+
+  const handleManualForceSync = () => {
+    if (!watchPartyOn || !wpSessionIdRef.current) return;
+    if (isDirectVideo && videoRef.current) {
+      const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
+      wpSeqRef.current = nextSeq;
+      publishWatchPartyPlayback({
+        sessionId: wpSessionIdRef.current,
+        paused: Boolean(videoRef.current.paused),
+        currentTime: Number(videoRef.current.currentTime || 0),
+        seq: nextSeq,
+        forceSeek: true
+      })
+        .then(() => showToast('⚡ Tempo enviado para o seu amor!', 'info'))
+        .catch(() => {});
+      return;
+    }
+
+    if (!extReady) {
+      showToast('Instale a extensão FudidoFlix Sync (pasta extension/) para sincronizar o player.', 'info');
+      return;
+    }
+    window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_QUERY_STATE' }, '*');
+  };
+
   const handleNextEpisode = () => {
     const currentSeasonData = seasons.find((s) => s.season_number === currentSeason);
     const maxEpisodes = currentSeasonData ? currentSeasonData.episode_count : 99;
 
     if (currentEpisode < maxEpisodes) {
-      setCurrentEpisode(currentEpisode + 1);
+      const nextEp = currentEpisode + 1;
+      setCurrentEpisode(nextEp);
+      broadcastMediaChange(currentSeason, nextEp, server);
     } else {
       const nextSeasonIdx = seasons.findIndex((s) => s.season_number === currentSeason) + 1;
       if (nextSeasonIdx < seasons.length) {
@@ -316,6 +637,7 @@ export default function PlayerModal({
         setCurrentSeason(nextSeason);
         setSelectedEpListSeason(nextSeason);
         setCurrentEpisode(1);
+        broadcastMediaChange(nextSeason, 1, server);
       } else {
         showToast('Você chegou ao último episódio da série!', 'info');
       }
@@ -323,6 +645,10 @@ export default function PlayerModal({
   };
 
   const handleClose = () => {
+    if (watchPartyOn && wpSessionIdRef.current && watchPartySession?.active) {
+      stopWatchParty(wpSessionIdRef.current).catch(() => {});
+    }
+    window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: false }, '*');
     onClose();
     if (onPlayerClose) {
       onPlayerClose();
@@ -418,18 +744,70 @@ export default function PlayerModal({
           </div>
         </div>
 
-        {/* Right: Server Selector Dropdown + TV Episode Controls */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Right: Watch Party + Server Selector Dropdown + TV Episode Controls */}
+        <div className="flex items-center gap-2 shrink-0">
           {!isTrailer && (
-            <NetflixDropdown
-              value={server}
-              options={serverOptions}
-              onChange={(val) => setServer(val)}
-              onOpenChange={setServerMenuOpen}
-              align="right"
-              menuClassName="w-64"
-              footerHint="Dica: para alternar áudio dublado/original ou ativar legendas, use ⚙️ ou CC dentro do player."
-            />
+            <>
+              <button
+                type="button"
+                onClick={handleToggleWatchParty}
+                className={`h-9 sm:h-10 px-3 rounded-[4px] border flex items-center gap-2 text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+                  watchPartyOn
+                    ? 'bg-[#E50914] hover:bg-[#c11119] text-white border-[#E50914] shadow-lg'
+                    : 'bg-black/80 hover:bg-black text-white border-white/25'
+                }`}
+                title={
+                  watchPartyOn
+                    ? extVideoConnected
+                      ? 'Player conectado via extensão'
+                      : extReady
+                      ? 'Extensão ativa — dê Play no vídeo para conectar'
+                      : 'Assistir Juntos ativo (sem extensão detectada)'
+                    : 'Convidar meu amor e sincronizar Play/Pause'
+                }
+              >
+                <Heart className={`w-4 h-4 ${watchPartyOn ? 'fill-white' : ''}`} />
+                <span className="hidden sm:inline">
+                  {watchPartyOn ? 'Juntos' : 'Assistir Juntos'}
+                </span>
+                {watchPartyOn && (
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      extVideoConnected || isDirectVideo
+                        ? 'bg-[#46d369]'
+                        : extReady
+                        ? 'bg-amber-300 animate-pulse'
+                        : 'bg-white/60'
+                    }`}
+                  />
+                )}
+              </button>
+
+              {watchPartyOn && (
+                <button
+                  type="button"
+                  onClick={handleManualForceSync}
+                  className="h-9 sm:h-10 px-2.5 rounded-[4px] bg-black/80 hover:bg-black text-amber-300 border border-white/25 flex items-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer"
+                  title="Sincronizar o mesmo segundo para os dois"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">Sincronizar</span>
+                </button>
+              )}
+
+              <NetflixDropdown
+                value={server}
+                options={serverOptions}
+                onChange={(val) => {
+                  setServer(val);
+                  broadcastMediaChange(currentSeason, currentEpisode, val);
+                }}
+                onOpenChange={setServerMenuOpen}
+                align="right"
+                menuClassName="w-64"
+                footerHint="Dica: para alternar áudio dublado/original ou ativar legendas, use ⚙️ ou CC dentro do player."
+              />
+            </>
           )}
 
           {type === 'tv' && !isTrailer && (
@@ -465,10 +843,7 @@ export default function PlayerModal({
 
       {/* Main Player Screen (NO restrictive sandbox on iframe!) */}
       <div className="w-full h-full flex-grow relative bg-black flex items-center justify-center">
-        {type === 'channel' ||
-        (resolvedStreamUrl &&
-          currentSeason === (initialSeason || 1) &&
-          currentEpisode === (initialEpisode || 1)) ? (
+        {isDirectVideo ? (
           <video
             ref={videoRef}
             className="w-full h-full object-contain"
@@ -476,6 +851,42 @@ export default function PlayerModal({
             autoPlay
             muted={type === 'channel'}
             playsInline
+            onPlay={() => {
+              if (!watchPartyOn || !wpSessionIdRef.current || Date.now() < localDirectSuppressUntilRef.current) return;
+              const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
+              wpSeqRef.current = nextSeq;
+              publishWatchPartyPlayback({
+                sessionId: wpSessionIdRef.current,
+                paused: false,
+                currentTime: videoRef.current?.currentTime || 0,
+                seq: nextSeq,
+                forceSeek: false
+              }).catch(() => {});
+            }}
+            onPause={() => {
+              if (!watchPartyOn || !wpSessionIdRef.current || Date.now() < localDirectSuppressUntilRef.current) return;
+              const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
+              wpSeqRef.current = nextSeq;
+              publishWatchPartyPlayback({
+                sessionId: wpSessionIdRef.current,
+                paused: true,
+                currentTime: videoRef.current?.currentTime || 0,
+                seq: nextSeq,
+                forceSeek: false
+              }).catch(() => {});
+            }}
+            onSeeked={() => {
+              if (!watchPartyOn || !wpSessionIdRef.current || Date.now() < localDirectSuppressUntilRef.current) return;
+              const nextSeq = Math.max(wpSeqRef.current, lastHandledSeqRef.current) + 1;
+              wpSeqRef.current = nextSeq;
+              publishWatchPartyPlayback({
+                sessionId: wpSessionIdRef.current,
+                paused: Boolean(videoRef.current?.paused),
+                currentTime: videoRef.current?.currentTime || 0,
+                seq: nextSeq,
+                forceSeek: true
+              }).catch(() => {});
+            }}
           />
         ) : playerUrl ? (
           <iframe
@@ -549,6 +960,7 @@ export default function PlayerModal({
                     onClick={() => {
                       setCurrentSeason(selectedEpListSeason);
                       setCurrentEpisode(ep.episode_number);
+                      broadcastMediaChange(selectedEpListSeason, ep.episode_number, server);
                     }}
                     className={`p-4 flex gap-3 hover:bg-white/5 cursor-pointer transition-colors ${
                       isActive ? 'bg-white/10 border-l-[3px] border-[#E50914] pl-3.5' : ''

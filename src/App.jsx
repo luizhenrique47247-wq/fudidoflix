@@ -15,8 +15,9 @@ import Profiles from './views/Profiles';
 import * as Storage from './services/storageService';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth } from './services/firebase';
-import { ArrowLeft, Loader2, ArrowUp, Trash2, LogOut, History, Search } from 'lucide-react';
+import { ArrowLeft, Loader2, ArrowUp, Trash2, LogOut, History, Search, Heart, Play, X } from 'lucide-react';
 import { fetchTMDB, IMG_POSTER_URL } from './services/api';
+import { getWatchPartyClientId, subscribeWatchParty } from './services/watchPartyService';
 
 const INTRO_WATCHED_KEY = 'fudidoFlixIntroWatched';
 
@@ -59,6 +60,22 @@ export default function App() {
   // Modal overlays states
   const [detailsMedia, setDetailsMedia] = useState(null);
   const [playerMedia, setPlayerMedia] = useState(null);
+
+  // Watch Party ("Assistir Juntos") global listener
+  const [watchPartySession, setWatchPartySession] = useState(null);
+  const [dismissedWpSessionId, setDismissedWpSessionId] = useState('');
+  const myWpClientId = getWatchPartyClientId();
+
+  useEffect(() => {
+    if (!isAuthenticated || !activeProfile?.id) {
+      setWatchPartySession(null);
+      return;
+    }
+    const unsub = subscribeWatchParty((session) => {
+      setWatchPartySession(session);
+    });
+    return () => unsub();
+  }, [isAuthenticated, activeProfile?.id]);
 
   // App confirm actions modals states
   const [confirmModal, setConfirmModal] = useState(null);
@@ -357,7 +374,8 @@ export default function App() {
     season = null,
     episode = null,
     itemData = null,
-    resolvedStreamUrl = null
+    resolvedStreamUrl = null,
+    extra = {}
   ) => {
     setPlayerMedia({
       id,
@@ -366,8 +384,29 @@ export default function App() {
       episode,
       itemData,
       resolvedStreamUrl,
-      isTrailer: false
+      isTrailer: false,
+      initialServer: extra.initialServer || null,
+      initialWatchParty: Boolean(extra.initialWatchParty)
     });
+  };
+
+  const handleJoinWatchParty = (wp) => {
+    if (!wp) return;
+    setDetailsMedia(null);
+    handlePlayMedia(
+      wp.mediaId,
+      wp.mediaType || 'movie',
+      wp.mediaType === 'tv' ? wp.season || 1 : null,
+      wp.mediaType === 'tv' ? wp.episode || 1 : null,
+      {
+        id: wp.mediaId,
+        title: wp.title,
+        name: wp.title,
+        poster_path: wp.posterPath || ''
+      },
+      wp.resolvedStreamUrl || null,
+      { initialServer: wp.server || null, initialWatchParty: true }
+    );
   };
 
   const handlePlayTrailer = async (id, type) => {
@@ -819,6 +858,10 @@ export default function App() {
           resolvedStreamUrl={playerMedia.resolvedStreamUrl}
           isTrailer={playerMedia.isTrailer}
           trailerKey={playerMedia.trailerKey}
+          initialServer={playerMedia.initialServer}
+          initialWatchParty={playerMedia.initialWatchParty}
+          watchPartySession={watchPartySession}
+          activeProfileName={activeProfile?.name || 'Meu amor'}
           onClose={() => setPlayerMedia(null)}
           onPlayerClose={() => {
             window.dispatchEvent(
@@ -827,6 +870,61 @@ export default function App() {
           }}
         />
       )}
+
+      {/* Watch Party Invite Banner ("Assistir Juntos") */}
+      {watchPartySession?.active &&
+        watchPartySession.hostId !== myWpClientId &&
+        watchPartySession.sessionId !== dismissedWpSessionId &&
+        !playerMedia && (
+          <div className="fixed bottom-5 right-5 z-[110] max-w-sm w-[calc(100vw-2.5rem)] bg-[#18181c]/95 border border-[#E50914]/50 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.9)] backdrop-blur-md p-3.5 flex items-center gap-3.5 animate-slide-up">
+            {watchPartySession.posterPath ? (
+              <img
+                src={`${IMG_POSTER_URL}${watchPartySession.posterPath}`}
+                alt={watchPartySession.title}
+                className="w-12 h-[72px] object-cover rounded-[4px] border border-white/15 shrink-0"
+              />
+            ) : (
+              <div className="w-12 h-[72px] rounded-[4px] bg-[#E50914]/20 border border-[#E50914]/40 flex items-center justify-center shrink-0">
+                <Heart className="w-5 h-5 text-[#E50914] fill-[#E50914]" />
+              </div>
+            )}
+
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-wider text-[#E50914]">
+                <Heart className="w-3 h-3 fill-[#E50914]" />
+                <span>Assistir Juntos</span>
+              </div>
+              <p className="text-xs sm:text-sm font-bold text-white truncate mt-0.5">
+                {watchPartySession.hostName || 'Seu amor'} abriu {watchPartySession.title}
+              </p>
+              {watchPartySession.mediaType === 'tv' && (
+                <p className="text-[11px] text-zinc-400">
+                  T{watchPartySession.season || 1} · E
+                  {String(watchPartySession.episode || 1).padStart(2, '0')}
+                </p>
+              )}
+              <div className="flex items-center gap-2 mt-2">
+                <button
+                  type="button"
+                  onClick={() => handleJoinWatchParty(watchPartySession)}
+                  className="px-3 py-1.5 bg-white hover:bg-zinc-200 text-black text-xs font-bold rounded-[4px] flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-black" />
+                  <span>Assistir Junto</span>
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setDismissedWpSessionId(watchPartySession.sessionId)}
+              className="self-start p-1 text-zinc-400 hover:text-white rounded-full hover:bg-white/10 transition-colors cursor-pointer"
+              aria-label="Dispensar convite"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
       {/* Unified App Confirmation Dialog Modal */}
       {confirmModal && (

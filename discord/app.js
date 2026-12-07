@@ -243,7 +243,8 @@ const transport = IS_LOOPBACK_TEST ? createLoopbackTransport() : createFirestore
 
 // Documentos isolados no Firestore para eliminar corridas de heartbeat vs SDP
 const presenceDocKey = () => `cine_amor_presence_${FIXED_ROOM_SLUG}`;
-const callDocKey = (peerId) => `cine_amor_call_${FIXED_ROOM_SLUG}_${peerId}`;
+const callOfferDocKey = () => `cine_amor_call_offer_${FIXED_ROOM_SLUG}`;
+const callAnswerDocKey = () => `cine_amor_call_answer_${FIXED_ROOM_SLUG}`;
 const screenTxDocKey = () => `cine_amor_screen_tx_${FIXED_ROOM_SLUG}`;
 const screenRxDocKey = () => `cine_amor_screen_rx_${FIXED_ROOM_SLUG}`;
 
@@ -332,29 +333,35 @@ const state = {
   // Received remote tracks (isolados por PC: callPc -> mic/cam, screenPc -> screenVideo/screenAudio)
   remoteTracks: { mic: null, cam: null, screenVideo: null, screenAudio: null },
 
-  // Connection 1: callPc (Voz + Câmera + DataChannel via Perfect Negotiation)
+  // Connection 1: callPc (Voz + Câmera + DataChannel via sessão determinística Offerer/Answerer)
   callPc: null,
+  callRole: null, // 'offerer' | 'answerer' | null
+  currentCallId: null,
   dataChannel: null,
   callSenders: { mic: null, cam: null },
+  callTransceivers: { audio: null, video: null },
   callRemotePeerId: null,
-  callMakingOffer: false,
-  callIgnoreOffer: false,
-  callSettingRemoteAnswerPending: false,
-  callNeedsRenegotiation: false,
-  callLocalDescSeq: 0,
-  callLastHandledRemoteDescSeq: 0,
-  callIceEpoch: 1,
-  callRemoteIceEpoch: 0,
-  callReconnectNonce: 0,
-  remoteReconnectNonce: 0,
+  callRemoteWantsVideo: false,
+  callRenegSeq: 0,
+  handledOfferRenegSeq: 0,
+  handledRenegReqSeq: 0,
+  handledReconnectReqSeq: 0,
+  answererRenegReqSeq: 0,
+  answererReconnectReqSeq: 0,
+  callPendingReneg: false,
+  callPendingIceRestart: false,
+  callIceRestartAttempted: false,
+  callFullReconnectAttempts: 0,
+  callIceGen: 1,
+  callRemoteIceGen: 0,
   callLocalIceCandidates: [],
   callPendingRemoteCandidates: [],
   callAddedRemoteCandidates: new Set(),
   callIceFlushTimer: null,
   callIceDisconnectTimer: null,
+  callIceFailTimer: null,
   callSignalingChain: Promise.resolve(),
-  remoteCallUnsub: null,
-  remoteCallPeerId: null,
+  callSignalUnsub: null,
 
   // Connection 2: screenPc (Transmissão de Tela Dedicada Broadcaster -> Viewer)
   screenPc: null,
@@ -362,6 +369,8 @@ const state = {
   currentScreenId: null,
   screenTargetViewerId: null,
   screenVideoSender: null,
+  screenRetryCount: 0,
+  screenRetryTimer: null,
   screenLocalCandidates: [],
   screenAddedRemoteCandidates: new Set(),
   screenPendingRemoteCandidates: [],
@@ -703,6 +712,13 @@ async function safePlayAudio(audioEl) {
   if (!audioEl || !audioEl.srcObject) return;
   try {
     await audioEl.play();
+    if (
+      el.audioUnlockBanner &&
+      (!el.remoteMicAudio?.srcObject || !el.remoteMicAudio.paused) &&
+      (!el.remoteScreenAudio?.srcObject || !el.remoteScreenAudio.paused)
+    ) {
+      el.audioUnlockBanner.style.display = 'none';
+    }
   } catch (err) {
     if (err?.name === 'NotAllowedError' && el.audioUnlockBanner) {
       el.audioUnlockBanner.style.display = 'flex';
@@ -1202,6 +1218,8 @@ function applyRemoteMediaRender() {
       ensureVoiceBoostGraph(micStream);
       applyAudioVolumes();
       safePlayAudio(el.remoteMicAudio);
+    } else if (el.remoteMicAudio.paused) {
+      safePlayAudio(el.remoteMicAudio);
     }
   } else if (el.remoteMicAudio && el.remoteMicAudio.srcObject) {
     el.remoteMicAudio.srcObject = null;
@@ -1249,23 +1267,21 @@ function applyRemoteMediaRender() {
       curScreenVid === screenVidTrack ? el.screenVideo.srcObject : new MediaStream([screenVidTrack]);
     attachStreamToVideo(el.screenVideo, scrStream);
 
-    const hasAudio = Boolean(
-      screenAudTrack &&
-        screenAudTrack.readyState === 'live' &&
-        (state.remotePeer?.hasScreenAudio ?? true)
-    );
-    if (hasAudio) {
+    const hasLiveAudioTrack = Boolean(screenAudTrack && screenAudTrack.readyState === 'live');
+    if (hasLiveAudioTrack) {
       const curScreenAud = el.remoteScreenAudio.srcObject?.getAudioTracks?.()[0];
       if (curScreenAud !== screenAudTrack) {
         el.remoteScreenAudio.srcObject = new MediaStream([screenAudTrack]);
         applyAudioVolumes();
+        safePlayAudio(el.remoteScreenAudio);
+      } else if (el.remoteScreenAudio.paused) {
         safePlayAudio(el.remoteScreenAudio);
       }
     } else if (el.remoteScreenAudio && el.remoteScreenAudio.srcObject) {
       el.remoteScreenAudio.srcObject = null;
     }
 
-    updateScreenLiveBadge(false, hasAudio, true);
+    updateScreenLiveBadge(false, hasLiveAudioTrack || Boolean(state.remotePeer?.hasScreenAudio), true);
   } else if (!state.isVirtualBrowserActive) {
     el.mainCinemaScreen.classList.remove('live');
     if (el.screenVideo && el.screenVideo.srcObject) el.screenVideo.srcObject = null;
@@ -1364,8 +1380,7 @@ function buildMyPresencePayload() {
     isScreenSharing: state.isScreenSharing,
     hasScreenAudio: state.hasScreenAudio,
     isVirtualBrowserActive: state.isVirtualBrowserActive,
-    virtualBrowserEmbedUrl: state.virtualBrowserEmbedUrl || null,
-    reconnectNonce: state.callReconnectNonce
+    virtualBrowserEmbedUrl: state.virtualBrowserEmbedUrl || null
   };
 }
 
@@ -1452,17 +1467,33 @@ function setupDataChannel(dc) {
       } else {
         unmountVirtualBrowser(false);
       }
+    } else if (msg.type === 'reneg_request' && state.callRole === 'offerer') {
+      const reqSeq = Number(msg.payload?.requestRenegSeq || 0);
+      if (reqSeq > state.handledRenegReqSeq) {
+        state.handledRenegReqSeq = reqSeq;
+        offererRenegotiate({ remoteWantsVideo: Boolean(msg.payload?.wantsVideo) });
+      }
+    } else if (msg.type === 'reconnect_request' && state.callRole === 'offerer' && state.remotePeerId) {
+      const reqSeq = Number(msg.payload?.requestReconnectSeq || 0);
+      if (reqSeq > state.handledReconnectReqSeq) {
+        state.handledReconnectReqSeq = reqSeq;
+        startCallWithPartner(state.remotePeerId);
+      }
     }
   };
 }
 
 // ============================================================================
-// CONEXÃO 1: callPc (VOZ + CÂMERA + DATACHANNEL COM PERFECT NEGOTIATION)
+// CONEXÃO 1: callPc (VOZ + CÂMERA + DATACHANNEL DETERMINÍSTICO SEM GLARE)
 // ============================================================================
 function closeCallPeerConnection() {
   if (state.callIceDisconnectTimer) {
     clearTimeout(state.callIceDisconnectTimer);
     state.callIceDisconnectTimer = null;
+  }
+  if (state.callIceFailTimer) {
+    clearTimeout(state.callIceFailTimer);
+    state.callIceFailTimer = null;
   }
   if (state.callIceFlushTimer) {
     clearTimeout(state.callIceFlushTimer);
@@ -1476,11 +1507,10 @@ function closeCallPeerConnection() {
     clearInterval(state.statsInterval);
     state.statsInterval = null;
   }
-  if (state.remoteCallUnsub) {
-    state.remoteCallUnsub();
-    state.remoteCallUnsub = null;
+  if (state.callSignalUnsub) {
+    state.callSignalUnsub();
+    state.callSignalUnsub = null;
   }
-  state.remoteCallPeerId = null;
 
   if (state.dataChannel) {
     try { state.dataChannel.close(); } catch {}
@@ -1498,17 +1528,23 @@ function closeCallPeerConnection() {
     state.callPc = null;
   }
 
+  state.callRole = null;
+  state.currentCallId = null;
   state.callSenders = { mic: null, cam: null };
+  state.callTransceivers = { audio: null, video: null };
   state.remoteTracks.mic = null;
   state.remoteTracks.cam = null;
   state.callRemotePeerId = null;
-  state.callMakingOffer = false;
-  state.callIgnoreOffer = false;
-  state.callSettingRemoteAnswerPending = false;
-  state.callNeedsRenegotiation = false;
-  state.callLastHandledRemoteDescSeq = 0;
-  state.callIceEpoch = Date.now();
-  state.callRemoteIceEpoch = 0;
+  state.callRemoteWantsVideo = false;
+  state.callRenegSeq = 0;
+  state.handledOfferRenegSeq = 0;
+  state.handledRenegReqSeq = 0;
+  state.handledReconnectReqSeq = 0;
+  state.callPendingReneg = false;
+  state.callPendingIceRestart = false;
+  state.callIceRestartAttempted = false;
+  state.callIceGen = 1;
+  state.callRemoteIceGen = 0;
   state.callLocalIceCandidates = [];
   state.callPendingRemoteCandidates = [];
   state.callAddedRemoteCandidates.clear();
@@ -1525,192 +1561,64 @@ function closeCallPeerConnection() {
 function enqueueCallSignaling(taskFn) {
   state.callSignalingChain = state.callSignalingChain
     .then(() => taskFn())
-    .catch((err) => console.warn('Erro na fila de sinalização da chamada:', err));
+    .catch((err) => console.warn('Erro na sinalização da chamada:', err));
   return state.callSignalingChain;
 }
 
-async function publishCallOutbox(fields = {}) {
-  if (!state.inCall || !state.callRemotePeerId) return;
-  try {
-    await transport.setDoc(
-      callDocKey(state.user.id),
-      {
-        from: state.user.id,
-        to: state.callRemotePeerId,
-        iceEpoch: state.callIceEpoch,
-        updatedAt: Date.now(),
-        ...fields
-      },
-      { merge: true }
-    );
-  } catch (err) {
-    if (err?.code === 'permission-denied') showAuthUnlockModal();
-    else console.warn('Erro ao enviar sinalização da chamada:', err);
-  }
-}
-
-function scheduleCallIceFlush(targetPc) {
+function scheduleCallIceFlush(targetPc, callId) {
   if (state.callIceFlushTimer) clearTimeout(state.callIceFlushTimer);
-  state.callIceFlushTimer = setTimeout(() => {
-    if (!state.inCall || state.callPc !== targetPc) return;
-    publishCallOutbox({ iceCandidates: state.callLocalIceCandidates });
-  }, 90);
+  state.callIceFlushTimer = setTimeout(async () => {
+    if (!state.inCall || state.callPc !== targetPc || state.currentCallId !== callId) return;
+    try {
+      if (state.callRole === 'offerer') {
+        await transport.setDoc(
+          callOfferDocKey(),
+          {
+            callId,
+            offererId: state.user.id,
+            answererId: state.callRemotePeerId,
+            iceGen: state.callIceGen,
+            candidates: state.callLocalIceCandidates,
+            updatedAt: Date.now()
+          },
+          { merge: true }
+        );
+      } else if (state.callRole === 'answerer') {
+        await transport.setDoc(
+          callAnswerDocKey(),
+          {
+            callId,
+            offererId: state.callRemotePeerId,
+            answererId: state.user.id,
+            iceGen: state.callIceGen,
+            candidates: state.callLocalIceCandidates,
+            updatedAt: Date.now()
+          },
+          { merge: true }
+        );
+      }
+    } catch (err) {
+      if (err?.code === 'permission-denied') showAuthUnlockModal();
+      else console.warn('Erro ao enviar ICE da chamada:', err);
+    }
+  }, 85);
 }
 
-async function flushCallPendingRemoteCandidates() {
-  if (!state.callPc || !state.callPc.remoteDescription) return;
+async function flushCallPendingRemoteCandidates(targetPc) {
+  if (!targetPc || !targetPc.remoteDescription) return;
   while (state.callPendingRemoteCandidates.length > 0) {
     const c = state.callPendingRemoteCandidates.shift();
     try {
-      await state.callPc.addIceCandidate(new RTCIceCandidate(c));
+      await targetPc.addIceCandidate(new RTCIceCandidate(c));
     } catch {
       // Ignore stale ICE
     }
   }
 }
 
-async function negotiateCall() {
-  const pc = state.callPc;
-  if (!pc || !state.inCall || !state.callRemotePeerId) return;
-  if (state.callMakingOffer || state.callSettingRemoteAnswerPending || pc.signalingState !== 'stable') {
-    state.callNeedsRenegotiation = true;
-    return;
-  }
-
-  state.callMakingOffer = true;
-  state.callNeedsRenegotiation = false;
-  try {
-    await pc.setLocalDescription();
-    state.callLocalDescSeq += 1;
-    await publishCallOutbox({
-      descSeq: state.callLocalDescSeq,
-      description: pc.localDescription.toJSON(),
-      iceCandidates: state.callLocalIceCandidates
-    });
-  } catch (err) {
-    console.warn('Erro em negotiateCall:', err);
-  } finally {
-    state.callMakingOffer = false;
-    if (state.callNeedsRenegotiation && state.callPc === pc && pc.signalingState === 'stable') {
-      queueMicrotask(() => negotiateCall());
-    }
-  }
-}
-
-function subscribeRemoteCallOutbox(remotePeerId, targetPc) {
-  if (state.remoteCallUnsub) {
-    state.remoteCallUnsub();
-    state.remoteCallUnsub = null;
-  }
-  state.remoteCallPeerId = remotePeerId;
-  const polite = state.user.id > remotePeerId;
-
-  state.remoteCallUnsub = transport.onSnapshot(
-    callDocKey(remotePeerId),
-    (snap) => {
-      if (!snap.exists() || state.callPc !== targetPc || !state.inCall) return;
-      const data = snap.data();
-      if (!data || data.from !== remotePeerId || data.to !== state.user.id) return;
-
-      // 1. ICE Candidates do parceiro
-      if (Array.isArray(data.iceCandidates)) {
-        if (data.iceEpoch && data.iceEpoch !== state.callRemoteIceEpoch) {
-          state.callRemoteIceEpoch = data.iceEpoch;
-          state.callAddedRemoteCandidates.clear();
-          state.callPendingRemoteCandidates = [];
-        }
-        for (const cand of data.iceCandidates) {
-          const key = `${cand.candidate}|${cand.sdpMid}|${cand.sdpMLineIndex}`;
-          if (state.callAddedRemoteCandidates.has(key)) continue;
-          state.callAddedRemoteCandidates.add(key);
-
-          if (targetPc.remoteDescription && !state.callIgnoreOffer) {
-            targetPc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-          } else {
-            state.callPendingRemoteCandidates.push(cand);
-          }
-        }
-      }
-
-      // 2. Offer / Answer via Perfect Negotiation
-      if (data.description && Number(data.descSeq) > state.callLastHandledRemoteDescSeq) {
-        const incomingSeq = Number(data.descSeq);
-        const description = data.description;
-        enqueueCallSignaling(async () => {
-          if (state.callPc !== targetPc || !state.inCall) return;
-          if (incomingSeq <= state.callLastHandledRemoteDescSeq) return;
-          state.callLastHandledRemoteDescSeq = incomingSeq;
-
-          const readyForOffer =
-            !state.callMakingOffer &&
-            (targetPc.signalingState === 'stable' || state.callSettingRemoteAnswerPending);
-          const offerCollision = description.type === 'offer' && !readyForOffer;
-
-          state.callIgnoreOffer = !polite && offerCollision;
-          if (state.callIgnoreOffer) return;
-
-          try {
-            state.callSettingRemoteAnswerPending = description.type === 'answer';
-            await targetPc.setRemoteDescription(new RTCSessionDescription(description));
-            state.callSettingRemoteAnswerPending = false;
-            await flushCallPendingRemoteCandidates();
-
-            if (description.type === 'offer') {
-              await targetPc.setLocalDescription();
-              state.callLocalDescSeq += 1;
-              await publishCallOutbox({
-                descSeq: state.callLocalDescSeq,
-                description: targetPc.localDescription.toJSON(),
-                iceCandidates: state.callLocalIceCandidates
-              });
-            }
-          } catch (err) {
-            state.callSettingRemoteAnswerPending = false;
-            console.warn('Erro ao processar SDP remoto em callPc:', err);
-          } finally {
-            if (state.callNeedsRenegotiation && state.callPc === targetPc && targetPc.signalingState === 'stable') {
-              queueMicrotask(() => negotiateCall());
-            }
-          }
-        });
-      }
-    },
-    (err) => console.warn('Erro listener call outbox:', err)
-  );
-}
-
-async function startCallWithPartner(remotePeerId) {
-  closeCallPeerConnection();
-  if (!state.inCall || !remotePeerId) return;
-
-  const pc = new RTCPeerConnection(RTC_CONFIG);
-  state.callPc = pc;
-  state.callRemotePeerId = remotePeerId;
-  state.callIceEpoch = Date.now();
-
-  const polite = state.user.id > remotePeerId;
-  if (!polite) {
-    const dc = pc.createDataChannel('cine-amor-ctrl', { ordered: true });
-    setupDataChannel(dc);
-  } else {
-    pc.ondatachannel = (event) => {
-      if (event.channel && event.channel.label === 'cine-amor-ctrl') {
-        setupDataChannel(event.channel);
-      }
-    };
-  }
-
-  // Anexa SOMENTE microfone e câmera ativa — nunca tracks de tela!
-  const micTrack = state.localMicStream?.getAudioTracks?.()[0];
-  if (micTrack && micTrack.readyState === 'live') {
-    state.callSenders.mic = pc.addTrack(micTrack, state.localMicStream);
-  }
-  const camTrack = state.isCameraOn ? state.localCamStream?.getVideoTracks?.()[0] : null;
-  if (camTrack && camTrack.readyState === 'live') {
-    state.callSenders.cam = pc.addTrack(camTrack, state.localCamStream);
-  }
-
+function attachCallPcCommonHandlers(pc, remotePeerId, callId) {
   pc.ontrack = (event) => {
+    if (state.callPc !== pc) return;
     const track = event.track;
     if (track.kind === 'audio') {
       state.remoteTracks.mic = track;
@@ -1733,55 +1641,447 @@ async function startCallWithPartner(remotePeerId) {
   };
 
   pc.onicecandidate = (event) => {
-    if (!event.candidate || state.callPc !== pc) return;
+    if (!event.candidate || state.callPc !== pc || state.currentCallId !== callId) return;
     state.callLocalIceCandidates.push(event.candidate.toJSON());
-    scheduleCallIceFlush(pc);
-  };
-
-  pc.onnegotiationneeded = () => {
-    if (state.callPc === pc) negotiateCall();
+    scheduleCallIceFlush(pc, callId);
   };
 
   pc.oniceconnectionstatechange = () => {
-    if (state.callPc !== pc) return;
+    if (state.callPc !== pc || state.currentCallId !== callId) return;
     const ice = pc.iceConnectionState;
+
     if (ice === 'connected' || ice === 'completed') {
       if (state.callIceDisconnectTimer) {
         clearTimeout(state.callIceDisconnectTimer);
         state.callIceDisconnectTimer = null;
       }
+      if (state.callIceFailTimer) {
+        clearTimeout(state.callIceFailTimer);
+        state.callIceFailTimer = null;
+      }
+      state.callIceRestartAttempted = false;
+      state.callFullReconnectAttempts = 0;
       updateRtcStatusUI(
         state.lastRttMs ? `Conectado • ${state.lastRttMs}ms` : 'Conectado em P2P',
         'connected'
       );
       refreshRtcStats();
+      applyRemoteMediaRender();
     } else if (ice === 'checking' || ice === 'new') {
-      updateRtcStatusUI('Conectando áudio/vídeo...', 'waiting');
+      updateRtcStatusUI('Conectando áudio...', 'waiting');
     } else if (ice === 'disconnected') {
-      updateRtcStatusUI('Conexão instável, recuperando...', 'waiting');
+      updateRtcStatusUI('Conexão instável, verificando...', 'waiting');
       if (!state.callIceDisconnectTimer) {
         state.callIceDisconnectTimer = setTimeout(() => {
-          if (state.inCall && state.remotePeerId && state.callPc === pc && pc.iceConnectionState === 'disconnected') {
-            startCallWithPartner(state.remotePeerId);
+          state.callIceDisconnectTimer = null;
+          if (!state.inCall || state.callPc !== pc || state.currentCallId !== callId) return;
+          if (pc.iceConnectionState !== 'disconnected') return;
+          if (state.callRole === 'offerer') {
+            offererRenegotiate({ iceRestart: true });
+          } else {
+            requestAnswererRenegotiation();
           }
-        }, 6500);
+        }, 5000);
       }
     } else if (ice === 'failed') {
-      updateRtcStatusUI('Reconectando chamada P2P...', 'failed');
-      setTimeout(() => {
-        if (state.inCall && state.remotePeerId === remotePeerId && state.callPc === pc && pc.iceConnectionState === 'failed') {
-          startCallWithPartner(remotePeerId);
-        }
-      }, 900);
+      updateRtcStatusUI('Falha P2P, recuperando...', 'failed');
+      if (state.callIceFailTimer) clearTimeout(state.callIceFailTimer);
+      if (state.callRole === 'offerer') {
+        const delayMs = !state.callIceRestartAttempted
+          ? 1200
+          : Math.min(10000, 3000 * Math.pow(2, Math.min(2, state.callFullReconnectAttempts)));
+        state.callIceFailTimer = setTimeout(() => {
+          state.callIceFailTimer = null;
+          if (!state.inCall || state.callPc !== pc || state.currentCallId !== callId) return;
+          if (pc.iceConnectionState !== 'failed') return;
+          if (!state.callIceRestartAttempted) {
+            state.callIceRestartAttempted = true;
+            offererRenegotiate({ iceRestart: true });
+          } else {
+            state.callFullReconnectAttempts += 1;
+            startCallWithPartner(remotePeerId);
+          }
+        }, delayMs);
+      } else {
+        // Answerer aguarda o Offerer iniciar ICE restart; só pede reconnect se passar 5s preso em failed
+        state.callIceFailTimer = setTimeout(() => {
+          state.callIceFailTimer = null;
+          if (!state.inCall || state.callPc !== pc || state.currentCallId !== callId) return;
+          if (pc.iceConnectionState === 'failed') {
+            requestAnswererReconnect();
+          }
+        }, 5000);
+      }
     }
     updateDiagnosticsUI();
   };
+}
 
-  subscribeRemoteCallOutbox(remotePeerId, pc);
+async function syncOffererTransceivers(pc) {
+  const micTrack = state.localMicStream?.getAudioTracks?.()[0] || null;
+  const micLive = micTrack && micTrack.readyState === 'live' ? micTrack : null;
+
+  if (!state.callTransceivers.audio) {
+    state.callTransceivers.audio = micLive
+      ? pc.addTransceiver(micLive, { direction: 'sendrecv', streams: [state.localMicStream] })
+      : pc.addTransceiver('audio', { direction: 'recvonly' });
+    state.callSenders.mic = state.callTransceivers.audio.sender;
+  } else {
+    state.callTransceivers.audio.direction = micLive ? 'sendrecv' : 'recvonly';
+    await state.callTransceivers.audio.sender.replaceTrack(micLive);
+    state.callSenders.mic = state.callTransceivers.audio.sender;
+  }
+
+  const camTrack = state.isCameraOn ? state.localCamStream?.getVideoTracks?.()[0] || null : null;
+  const camLive = camTrack && camTrack.readyState === 'live' ? camTrack : null;
+  const wantVideo = Boolean(camLive || state.callRemoteWantsVideo || state.remotePeer?.isCameraOn);
+
+  if (wantVideo) {
+    if (!state.callTransceivers.video) {
+      state.callTransceivers.video = camLive
+        ? pc.addTransceiver(camLive, { direction: 'sendrecv', streams: [state.localCamStream] })
+        : pc.addTransceiver('video', { direction: 'recvonly' });
+      state.callSenders.cam = state.callTransceivers.video.sender;
+    } else {
+      state.callTransceivers.video.direction = camLive ? 'sendrecv' : 'recvonly';
+      await state.callTransceivers.video.sender.replaceTrack(camLive);
+      state.callSenders.cam = state.callTransceivers.video.sender;
+    }
+  } else if (state.callTransceivers.video) {
+    state.callTransceivers.video.direction = 'inactive';
+    await state.callTransceivers.video.sender.replaceTrack(null);
+    state.callSenders.cam = null;
+  }
+}
+
+async function offererRenegotiate({ iceRestart = false, remoteWantsVideo = null } = {}) {
+  const pc = state.callPc;
+  const callId = state.currentCallId;
+  if (!pc || state.callRole !== 'offerer' || !state.inCall || !state.callRemotePeerId) return;
+
+  if (remoteWantsVideo !== null) {
+    state.callRemoteWantsVideo = Boolean(remoteWantsVideo);
+  }
+
+  return enqueueCallSignaling(async () => {
+    if (state.callPc !== pc || state.currentCallId !== callId || !state.inCall) return;
+
+    if (pc.signalingState !== 'stable') {
+      state.callPendingReneg = true;
+      if (iceRestart) state.callPendingIceRestart = true;
+      return;
+    }
+
+    await syncOffererTransceivers(pc);
+
+    if (iceRestart) {
+      state.callIceGen += 1;
+      state.callLocalIceCandidates = [];
+    }
+
+    const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+    await pc.setLocalDescription(offer);
+    state.callRenegSeq += 1;
+
+    await transport.setDoc(callOfferDocKey(), {
+      callId,
+      offererId: state.user.id,
+      answererId: state.callRemotePeerId,
+      renegSeq: state.callRenegSeq,
+      iceGen: state.callIceGen,
+      offer: { type: 'offer', sdp: offer.sdp },
+      candidates: state.callLocalIceCandidates,
+      updatedAt: Date.now()
+    });
+  });
+}
+
+async function syncAnswererTransceivers(pc) {
+  const micTrack = state.localMicStream?.getAudioTracks?.()[0] || null;
+  const micLive = micTrack && micTrack.readyState === 'live' ? micTrack : null;
+  const camTrack = state.isCameraOn ? state.localCamStream?.getVideoTracks?.()[0] || null : null;
+  const camLive = camTrack && camTrack.readyState === 'live' ? camTrack : null;
+
+  const transceivers = pc.getTransceivers();
+  const audT = transceivers.find((t) => t.receiver?.track?.kind === 'audio');
+  if (audT) {
+    state.callTransceivers.audio = audT;
+    state.callSenders.mic = audT.sender;
+    audT.direction = micLive ? 'sendrecv' : 'recvonly';
+    await audT.sender.replaceTrack(micLive);
+  }
+
+  const vidT = transceivers.find((t) => t.receiver?.track?.kind === 'video');
+  if (vidT) {
+    state.callTransceivers.video = vidT;
+    state.callSenders.cam = camLive ? vidT.sender : null;
+    vidT.direction = camLive ? 'sendrecv' : 'recvonly';
+    await vidT.sender.replaceTrack(camLive);
+  }
+}
+
+async function requestAnswererRenegotiation() {
+  if (!state.inCall || state.callRole !== 'answerer' || !state.callRemotePeerId) return;
+  state.answererRenegReqSeq += 1;
+  const seq = state.answererRenegReqSeq;
+  const payload = {
+    callId: state.currentCallId,
+    offererId: state.callRemotePeerId,
+    answererId: state.user.id,
+    requestRenegSeq: seq,
+    wantsVideo: state.isCameraOn,
+    updatedAt: Date.now()
+  };
+  sendControlMessage('reneg_request', { requestRenegSeq: seq, wantsVideo: state.isCameraOn });
+  await transport.setDoc(callAnswerDocKey(), payload, { merge: true }).catch(() => {});
+}
+
+async function requestAnswererReconnect() {
+  if (!state.inCall || state.callRole !== 'answerer' || !state.callRemotePeerId) return;
+  state.answererReconnectReqSeq += 1;
+  const seq = state.answererReconnectReqSeq;
+  sendControlMessage('reconnect_request', { requestReconnectSeq: seq });
+  await transport
+    .setDoc(
+      callAnswerDocKey(),
+      {
+        callId: state.currentCallId,
+        offererId: state.callRemotePeerId,
+        answererId: state.user.id,
+        requestReconnectSeq: seq,
+        updatedAt: Date.now()
+      },
+      { merge: true }
+    )
+    .catch(() => {});
+}
+
+async function startOffererCall(remotePeerId) {
+  const prevReconnectCount = state.callFullReconnectAttempts;
+  closeCallPeerConnection();
+  state.callFullReconnectAttempts = prevReconnectCount;
+  if (!state.inCall || !remotePeerId) return;
+
+  const callId = `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const pc = new RTCPeerConnection(RTC_CONFIG);
+
+  state.callPc = pc;
+  state.callRole = 'offerer';
+  state.currentCallId = callId;
+  state.callRemotePeerId = remotePeerId;
+  state.callRemoteWantsVideo = Boolean(state.remotePeer?.isCameraOn);
+  state.callIceGen = 1;
+  state.callRenegSeq = 0;
+
+  const dc = pc.createDataChannel('cine-amor-ctrl', { ordered: true });
+  setupDataChannel(dc);
+  attachCallPcCommonHandlers(pc, remotePeerId, callId);
+
+  // Escuta respostas do Answerer em callAnswerDocKey
+  state.callSignalUnsub = transport.onSnapshot(
+    callAnswerDocKey(),
+    (snap) => {
+      if (!snap.exists() || state.callPc !== pc || state.currentCallId !== callId || !state.inCall) return;
+      const ans = snap.data();
+      if (!ans || ans.offererId !== state.user.id || ans.answererId !== remotePeerId) return;
+      if (ans.callId !== callId) return;
+
+      // 1. Solicitação de reconnect sincronizado vinda do Answerer
+      if (Number(ans.requestReconnectSeq || 0) > state.handledReconnectReqSeq) {
+        state.handledReconnectReqSeq = Number(ans.requestReconnectSeq);
+        startCallWithPartner(remotePeerId);
+        return;
+      }
+
+      // 2. ICE Candidates (isolados por geração)
+      if (Array.isArray(ans.candidates) && Number(ans.iceGen || 1) === state.callIceGen) {
+        if (ans.iceGen !== state.callRemoteIceGen) {
+          state.callRemoteIceGen = ans.iceGen;
+          state.callAddedRemoteCandidates.clear();
+          state.callPendingRemoteCandidates = [];
+        }
+        for (const cand of ans.candidates) {
+          const key = `${cand.candidate}|${cand.sdpMid}|${cand.sdpMLineIndex}`;
+          if (state.callAddedRemoteCandidates.has(key)) continue;
+          state.callAddedRemoteCandidates.add(key);
+
+          if (pc.remoteDescription) {
+            pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          } else {
+            state.callPendingRemoteCandidates.push(cand);
+          }
+        }
+      }
+
+      // 3. Answer SDP + fila de renegociação solicitada pelo Answerer
+      enqueueCallSignaling(async () => {
+        if (state.callPc !== pc || state.currentCallId !== callId || !state.inCall) return;
+
+        if (
+          ans.answer &&
+          Number(ans.renegSeq) === state.callRenegSeq &&
+          pc.signalingState === 'have-local-offer'
+        ) {
+          await pc.setRemoteDescription(new RTCSessionDescription(ans.answer));
+          await flushCallPendingRemoteCandidates(pc);
+        }
+
+        const reqReneg = Number(ans.requestRenegSeq || 0);
+        if (reqReneg > state.handledRenegReqSeq) {
+          state.handledRenegReqSeq = reqReneg;
+          state.callRemoteWantsVideo = Boolean(ans.wantsVideo);
+          state.callPendingReneg = true;
+        }
+
+        if (state.callPendingReneg && pc.signalingState === 'stable') {
+          const doIceRestart = state.callPendingIceRestart;
+          state.callPendingReneg = false;
+          state.callPendingIceRestart = false;
+          queueMicrotask(() => offererRenegotiate({ iceRestart: doIceRestart }));
+        }
+      });
+    },
+    (err) => console.warn('Erro listener answer callPc:', err)
+  );
+
+  state.statsInterval = setInterval(refreshRtcStats, 2500);
+  await offererRenegotiate();
+}
+
+function startAnswererCall(remotePeerId) {
+  closeCallPeerConnection();
+  if (!state.inCall || !remotePeerId) return;
+
+  state.callRole = 'answerer';
+  state.callRemotePeerId = remotePeerId;
   state.statsInterval = setInterval(refreshRtcStats, 2500);
 
-  if (!polite && (micTrack || camTrack || state.dataChannel)) {
-    negotiateCall();
+  state.callSignalUnsub = transport.onSnapshot(
+    callOfferDocKey(),
+    (snap) => {
+      if (!snap.exists() || state.callRole !== 'answerer' || !state.inCall) return;
+      const off = snap.data();
+      if (!off || off.offererId !== remotePeerId || off.answererId !== state.user.id || !off.offer) {
+        return;
+      }
+
+      enqueueCallSignaling(async () => {
+        if (!state.inCall || state.callRole !== 'answerer' || off.offererId !== state.remotePeerId) {
+          return;
+        }
+
+        // Nova sessão sincronizada iniciada pelo Offerer -> cria callPc limpo
+        if (off.callId !== state.currentCallId || !state.callPc) {
+          if (state.callPc) {
+            try {
+              state.callPc.ontrack = null;
+              state.callPc.onicecandidate = null;
+              state.callPc.oniceconnectionstatechange = null;
+              state.callPc.ondatachannel = null;
+              state.callPc.close();
+            } catch {}
+          }
+          if (state.dataChannel) {
+            try { state.dataChannel.close(); } catch {}
+            state.dataChannel = null;
+          }
+
+          const pc = new RTCPeerConnection(RTC_CONFIG);
+          state.callPc = pc;
+          state.currentCallId = off.callId;
+          state.handledOfferRenegSeq = 0;
+          state.answererRenegReqSeq = 0;
+          state.answererReconnectReqSeq = 0;
+          state.callIceGen = Number(off.iceGen || 1);
+          state.callRemoteIceGen = 0;
+          state.callLocalIceCandidates = [];
+          state.callPendingRemoteCandidates = [];
+          state.callAddedRemoteCandidates.clear();
+          state.remoteTracks.mic = null;
+          state.remoteTracks.cam = null;
+          state.callTransceivers = { audio: null, video: null };
+          state.callSenders = { mic: null, cam: null };
+
+          pc.ondatachannel = (event) => {
+            if (event.channel && event.channel.label === 'cine-amor-ctrl') {
+              setupDataChannel(event.channel);
+            }
+          };
+          attachCallPcCommonHandlers(pc, remotePeerId, off.callId);
+        }
+
+        const activePc = state.callPc;
+        const incomingSeq = Number(off.renegSeq || 1);
+        const offerIceGen = Number(off.iceGen || 1);
+
+        // Novo Offer ou Renegociação -> aplica SDP e responde
+        if (incomingSeq > state.handledOfferRenegSeq) {
+          state.handledOfferRenegSeq = incomingSeq;
+          if (offerIceGen !== state.callIceGen) {
+            state.callIceGen = offerIceGen;
+            state.callLocalIceCandidates = [];
+          }
+
+          await activePc.setRemoteDescription(new RTCSessionDescription(off.offer));
+          await syncAnswererTransceivers(activePc);
+
+          const answer = await activePc.createAnswer();
+          await activePc.setLocalDescription(answer);
+
+          await transport.setDoc(callAnswerDocKey(), {
+            callId: off.callId,
+            offererId: off.offererId,
+            answererId: state.user.id,
+            renegSeq: incomingSeq,
+            iceGen: state.callIceGen,
+            answer: { type: 'answer', sdp: answer.sdp },
+            candidates: state.callLocalIceCandidates,
+            requestRenegSeq: state.answererRenegReqSeq,
+            wantsVideo: state.isCameraOn,
+            requestReconnectSeq: state.answererReconnectReqSeq,
+            updatedAt: Date.now()
+          });
+
+          await flushCallPendingRemoteCandidates(activePc);
+
+          // Caso Answerer já esteja com câmera ligada mas Offer inicial ainda veio sem m=video
+          if (state.isCameraOn && !state.callTransceivers.video) {
+            queueMicrotask(() => requestAnswererRenegotiation());
+          }
+        }
+
+        // Processa ICE candidates do Offerer na geração atual
+        if (Array.isArray(off.candidates)) {
+          if (offerIceGen !== state.callRemoteIceGen) {
+            state.callRemoteIceGen = offerIceGen;
+            state.callAddedRemoteCandidates.clear();
+            state.callPendingRemoteCandidates = [];
+          }
+          for (const cand of off.candidates) {
+            const key = `${cand.candidate}|${cand.sdpMid}|${cand.sdpMLineIndex}`;
+            if (state.callAddedRemoteCandidates.has(key)) continue;
+            state.callAddedRemoteCandidates.add(key);
+
+            if (activePc.remoteDescription) {
+              activePc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            } else {
+              state.callPendingRemoteCandidates.push(cand);
+            }
+          }
+        }
+      });
+    },
+    (err) => console.warn('Erro listener offer callPc:', err)
+  );
+}
+
+async function startCallWithPartner(remotePeerId) {
+  if (!state.inCall || !remotePeerId) return;
+  const isOfferer = state.user.id < remotePeerId;
+  if (isOfferer) {
+    await startOffererCall(remotePeerId);
+  } else {
+    startAnswererCall(remotePeerId);
   }
 }
 
@@ -1789,6 +2089,10 @@ async function startCallWithPartner(remotePeerId) {
 // CONEXÃO 2: screenPc (TRANSMISSÃO DE TELA + ÁUDIO ESTÉREO DEDICADA)
 // ============================================================================
 function closeScreenPeerConnection() {
+  if (state.screenRetryTimer) {
+    clearTimeout(state.screenRetryTimer);
+    state.screenRetryTimer = null;
+  }
   if (state.screenIceFlushTimer) {
     clearTimeout(state.screenIceFlushTimer);
     state.screenIceFlushTimer = null;
@@ -1910,10 +2214,26 @@ async function startScreenBroadcastToViewer(viewerId) {
   };
 
   pc.oniceconnectionstatechange = () => {
-    if (state.screenPc !== pc) return;
-    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+    if (state.screenPc !== pc || state.currentScreenId !== screenId) return;
+    const ice = pc.iceConnectionState;
+    if (ice === 'connected' || ice === 'completed') {
+      state.screenRetryCount = 0;
       if (state.screenVideoSender) applyScreenVideoQualityParams(state.screenVideoSender);
       refreshRtcStats();
+    } else if (
+      ice === 'failed' &&
+      state.inCall &&
+      state.isScreenSharing &&
+      state.remotePeerId === viewerId &&
+      state.screenRetryCount < 2
+    ) {
+      state.screenRetryCount += 1;
+      if (state.screenRetryTimer) clearTimeout(state.screenRetryTimer);
+      state.screenRetryTimer = setTimeout(() => {
+        if (state.inCall && state.isScreenSharing && state.remotePeerId === viewerId && state.screenPc === pc) {
+          startScreenBroadcastToViewer(viewerId);
+        }
+      }, 2000);
     }
     updateDiagnosticsUI();
   };
@@ -2275,7 +2595,7 @@ function subscribeRoom() {
       if (partnerId && partnerId !== previousPartnerId) {
         playSfx('join');
         showToast(`💜 ${partner?.name || 'Seu amor'} entrou na sala!`);
-        state.remoteReconnectNonce = partner?.reconnectNonce || 0;
+        state.callFullReconnectAttempts = 0;
         startCallWithPartner(partnerId);
 
         if (state.isScreenSharing && state.localScreenStream) {
@@ -2295,12 +2615,7 @@ function subscribeRoom() {
         if (state.pinnedUser === 'remote') togglePinSwap('remote');
         updateRtcStatusUI('Aguardando parceiro...', 'waiting');
         applyRemoteMediaRender();
-      } else if (
-        partnerId &&
-        (!state.callPc ||
-          (partner?.reconnectNonce && partner.reconnectNonce !== state.remoteReconnectNonce))
-      ) {
-        state.remoteReconnectNonce = partner?.reconnectNonce || 0;
+      } else if (partnerId && !state.callPc) {
         startCallWithPartner(partnerId);
         if (state.isScreenSharing && state.localScreenStream) {
           startScreenBroadcastToViewer(partnerId);
@@ -2417,20 +2732,13 @@ async function acquireScreenStream() {
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
-        autoGainControl: false,
-        restrictOwnAudio: true
+        autoGainControl: false
       },
       selfBrowserSurface: 'exclude',
       surfaceSwitching: 'include',
-      systemAudio: 'include',
-      windowAudio: 'window'
-    },
-    {
-      video: videoIdeal,
-      audio: { restrictOwnAudio: true },
       systemAudio: 'include'
     },
-    { video: videoIdeal, audio: true },
+    { video: videoIdeal, audio: true, systemAudio: 'include' },
     { video: true, audio: true },
     { video: true, audio: false }
   ];
@@ -2630,10 +2938,15 @@ async function leaveCall() {
   state.isDeafened = false;
 
   try {
+    const prevRole = state.callRole;
     await transport.updateDoc(presenceDocKey(), {
       [`peers.${state.user.id}`]: transport.deleteFieldSentinel()
     });
-    await transport.deleteDoc(callDocKey(state.user.id)).catch(() => {});
+    if (prevRole === 'offerer') {
+      await transport.deleteDoc(callOfferDocKey()).catch(() => {});
+    } else if (prevRole === 'answerer') {
+      await transport.deleteDoc(callAnswerDocKey()).catch(() => {});
+    }
     if (wasBroadcaster) {
       await transport.setDoc(
         screenTxDocKey(),
@@ -2671,10 +2984,14 @@ async function toggleMute() {
       state.localMicStream = await acquireMicrophoneStream();
       const micTrack = state.localMicStream.getAudioTracks()[0];
       if (state.callPc && micTrack) {
-        if (state.callSenders.mic) {
-          await state.callSenders.mic.replaceTrack(micTrack);
-        } else {
-          state.callSenders.mic = state.callPc.addTrack(micTrack, state.localMicStream);
+        if (state.callRole === 'offerer') {
+          await offererRenegotiate();
+        } else if (state.callRole === 'answerer') {
+          if (state.callTransceivers.audio) {
+            state.callTransceivers.audio.direction = 'sendrecv';
+            await state.callTransceivers.audio.sender.replaceTrack(micTrack);
+          }
+          await requestAnswererRenegotiation();
         }
       }
       state.micAnalyserStop = attachVuMeter(state.localMicStream, el.activeMicVuFill, (speaking) => {
@@ -2717,14 +3034,6 @@ async function toggleCamera() {
   if (!state.inCall) return;
 
   if (state.isCameraOn) {
-    if (state.callPc && state.callSenders.cam) {
-      try {
-        state.callPc.removeTrack(state.callSenders.cam);
-      } catch {
-        // Ignore if already removed
-      }
-      state.callSenders.cam = null;
-    }
     if (state.localCamStream) {
       stopSyntheticHelper(state.localCamStream);
       state.localCamStream.getTracks().forEach((t) => t.stop());
@@ -2735,6 +3044,18 @@ async function toggleCamera() {
     el.toggleCameraBtn.classList.remove('active');
     state.isCameraOn = false;
     playSfx('screen_off');
+
+    if (state.callPc) {
+      if (state.callRole === 'offerer') {
+        await offererRenegotiate();
+      } else if (state.callRole === 'answerer') {
+        if (state.callTransceivers.video) {
+          await state.callTransceivers.video.sender.replaceTrack(null).catch(() => {});
+          state.callSenders.cam = null;
+        }
+        await requestAnswererRenegotiation();
+      }
+    }
   } else {
     try {
       const camStream = await acquireCameraStream();
@@ -2754,10 +3075,15 @@ async function toggleCamera() {
       playSfx('screen_on');
 
       if (state.callPc) {
-        if (state.callSenders.cam && state.callSenders.cam.track) {
-          await state.callSenders.cam.replaceTrack(camTrack);
-        } else {
-          state.callSenders.cam = state.callPc.addTrack(camTrack, camStream);
+        if (state.callRole === 'offerer') {
+          await offererRenegotiate();
+        } else if (state.callRole === 'answerer') {
+          if (state.callTransceivers.video) {
+            state.callTransceivers.video.direction = 'sendrecv';
+            await state.callTransceivers.video.sender.replaceTrack(camTrack);
+            state.callSenders.cam = state.callTransceivers.video.sender;
+          }
+          await requestAnswererRenegotiation();
         }
       }
 
@@ -2807,6 +3133,13 @@ async function startScreenShare() {
     state.localScreenStream = newStream;
     state.isScreenSharing = true;
     state.hasScreenAudio = Boolean(audTrack);
+    state.screenRetryCount = 0;
+
+    console.info('[CineAmor] Tela capturada:', {
+      hasVideo: Boolean(vidTrack),
+      hasAudio: Boolean(audTrack),
+      audioLabel: audTrack?.label || null
+    });
 
     el.toggleScreenBtn.classList.add('active');
     el.screenBtnLabel.textContent = 'Parar Tela';
@@ -3151,6 +3484,8 @@ if (IS_LOOPBACK_TEST) {
         peerId: state.user.id,
         name: getMyDisplayName(),
         remotePeerId: state.remotePeerId,
+        callRole: state.callRole,
+        currentCallId: state.currentCallId,
         inCall: state.inCall,
         isCameraOn: state.isCameraOn,
         isScreenSharing: state.isScreenSharing,
@@ -3365,6 +3700,12 @@ function init() {
     else resetFsIdle();
   });
   el.callGrid.addEventListener('mousemove', resetFsIdle);
+  el.callGrid.addEventListener('pointerdown', () => {
+    if (!state.inCall) return;
+    getAudioCtx();
+    if (el.remoteMicAudio?.srcObject && el.remoteMicAudio.paused) safePlayAudio(el.remoteMicAudio);
+    if (el.remoteScreenAudio?.srcObject && el.remoteScreenAudio.paused) safePlayAudio(el.remoteScreenAudio);
+  });
 
   el.localTile.addEventListener('click', () => togglePinSwap('local'));
   el.remoteCamSlot.addEventListener('click', () => togglePinSwap('remote'));
@@ -3400,8 +3741,10 @@ function init() {
         if (state.callPc && nextTrack) {
           if (state.callSenders.mic) {
             await state.callSenders.mic.replaceTrack(nextTrack);
+          } else if (state.callRole === 'offerer') {
+            await offererRenegotiate();
           } else {
-            state.callSenders.mic = state.callPc.addTrack(nextTrack, nextStream);
+            await requestAnswererRenegotiation();
           }
         }
         if (state.micAnalyserStop) state.micAnalyserStop();
@@ -3445,10 +3788,13 @@ function init() {
       showToast('Aguardando um parceiro na sala para reconectar.');
       return;
     }
-    state.callReconnectNonce += 1;
-    writeMyPresence();
-    startCallWithPartner(state.remotePeerId);
+    if (state.callRole === 'offerer') {
+      startCallWithPartner(state.remotePeerId);
+    } else {
+      requestAnswererReconnect();
+    }
     if (state.isScreenSharing && state.localScreenStream) {
+      state.screenRetryCount = 0;
       startScreenBroadcastToViewer(state.remotePeerId);
     }
     showToast('🔄 Reconexão P2P solicitada...');

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   signInWithEmailAndPassword,
   setPersistence,
@@ -23,13 +23,13 @@ export async function loginWithFirebase(password) {
     if (err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
       throw new Error('Senha incorreta! Verifique e tente novamente.');
     } else if (err.code === 'auth/user-not-found') {
-      throw new Error(`Usuário não cadastrado no Firebase Console. Crie o e-mail ${ADMIN_EMAIL} no console!`);
+      throw new Error('Conta de acesso não cadastrada no servidor de autenticação.');
     } else if (err.code === 'auth/too-many-requests') {
       throw new Error('Muitas tentativas sem sucesso. Aguarde um instante.');
     } else if (err.code === 'auth/invalid-api-key' || err.code === 'auth/invalid-app-id') {
-      throw new Error('Chaves do Firebase não configuradas! Verifique o firebase.js.');
+      throw new Error('Configuração de autenticação indisponível no momento.');
     } else {
-      throw new Error(err.message || 'Falha ao autenticar no Firebase. Tente novamente.');
+      throw new Error('Falha ao autenticar. Verifique sua conexão e tente novamente.');
     }
   }
 }
@@ -40,6 +40,15 @@ export default function Login({ onLoginSuccess }) {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [shakeError, setShakeError] = useState(false);
+  const [allowBgVideo, setAllowBgVideo] = useState(true);
+
+  useEffect(() => {
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const saveData = Boolean(navigator.connection?.saveData);
+    if (reduced || saveData) {
+      setAllowBgVideo(false);
+    }
+  }, []);
 
   const triggerError = (msg) => {
     setErrorMsg(msg);
@@ -47,7 +56,8 @@ export default function Login({ onLoginSuccess }) {
     setTimeout(() => setShakeError(true), 10);
   };
 
-  const handleLogin = async () => {
+  const handleLogin = async (e) => {
+    if (e?.preventDefault) e.preventDefault();
     if (!password || !password.trim()) {
       triggerError('Por favor, digite a senha de acesso.');
       return;
@@ -63,30 +73,31 @@ export default function Login({ onLoginSuccess }) {
         onLoginSuccess();
       }
     } catch (err) {
-      setPassword('');
       triggerError(err.message || 'Senha incorreta! Tente novamente.');
       setLoading(false);
     }
   };
 
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter') {
-      handleLogin();
-    }
-  };
-
   return (
     <div className="min-h-screen text-white relative select-none flex items-center justify-start pl-6 pr-6 md:pl-20 lg:pl-28 overflow-hidden font-sans bg-black">
-      {/* Background Video */}
-      <video
-        autoPlay
-        loop
-        muted
-        playsInline
-        className="fixed inset-0 w-full h-full object-cover z-0 scale-[1.02]"
-      >
-        <source src="./videologin.mp4" type="video/mp4" />
-      </video>
+      {/* Background Video (skipped under Save-Data or Reduced Motion) */}
+      {allowBgVideo ? (
+        <video
+          autoPlay
+          loop
+          muted
+          playsInline
+          poster="./Cu1XfRE.png"
+          className="fixed inset-0 w-full h-full object-cover z-0 scale-[1.02]"
+        >
+          <source src="./videologin.mp4" type="video/mp4" />
+        </video>
+      ) : (
+        <div
+          className="fixed inset-0 z-0 opacity-30 bg-cover bg-center"
+          style={{ backgroundImage: "url('./Cu1XfRE.png')" }}
+        />
+      )}
 
       {/* Refined Cinematic Gradient Overlays */}
       <div className="fixed inset-0 bg-gradient-to-r from-black/90 via-black/55 to-black/25 pointer-events-none z-10" />
@@ -121,7 +132,7 @@ export default function Login({ onLoginSuccess }) {
           </div>
         )}
 
-        <div className="space-y-4">
+        <form onSubmit={handleLogin} className="space-y-4">
           <div className="relative">
             <Lock className="w-4 h-4 text-zinc-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -131,8 +142,8 @@ export default function Login({ onLoginSuccess }) {
                 setPassword(e.target.value);
                 if (errorMsg) setErrorMsg('');
               }}
-              onKeyDown={handleKeyDown}
               placeholder="Senha de Acesso"
+              autoComplete="current-password"
               disabled={loading}
               autoFocus
               className="w-full bg-[#1f1f23]/90 border border-white/15 focus:border-white rounded-[4px] pl-11 pr-11 py-3.5 text-sm text-white placeholder-zinc-400 focus:outline-none transition-colors"
@@ -148,7 +159,7 @@ export default function Login({ onLoginSuccess }) {
           </div>
 
           <button
-            onClick={handleLogin}
+            type="submit"
             disabled={loading || !password}
             className="w-full py-3.5 bg-[#E50914] hover:bg-[#c11119] active:scale-[0.99] text-white font-bold text-sm rounded-[4px] transition-all cursor-pointer flex items-center justify-center gap-2 disabled:bg-zinc-800 disabled:text-zinc-500 disabled:cursor-not-allowed shadow-lg"
           >
@@ -161,7 +172,7 @@ export default function Login({ onLoginSuccess }) {
               <span>Entrar</span>
             )}
           </button>
-        </div>
+        </form>
 
         <p className="mt-6 text-xs text-zinc-500 leading-relaxed">
           Acesso privado protegido via Firebase Auth.

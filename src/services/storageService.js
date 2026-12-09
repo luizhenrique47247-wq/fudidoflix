@@ -40,6 +40,19 @@ export function unlistenKey(key) {
   syncedListeners.delete(key);
 }
 
+export function stopFirestoreSync() {
+  for (const unsub of syncedListeners.values()) {
+    if (typeof unsub === 'function') {
+      try {
+        unsub();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+  syncedListeners.clear();
+}
+
 export async function syncToFirestore(key, items) {
   // Atualiza a UI imediatamente (otimista), mesmo antes da resposta do Firestore
   notifyStorageUpdated(key);
@@ -74,6 +87,22 @@ export function listenToKey(key) {
           notifyStorageUpdated(key);
 
           if (key === PROFILES_KEY && Array.isArray(data.items)) {
+            const activeIds = new Set(data.items.map((p) => String(p.id)));
+            const profilePrefixes = [
+              `${MY_LIST_KEY}_`,
+              `${WATCHED_HISTORY_KEY}_`,
+              `${CONTINUE_WATCHING_KEY}_`,
+              `${WATCHED_EPISODES_KEY}_`
+            ];
+            for (const listenedKey of [...syncedListeners.keys()]) {
+              const matchedPrefix = profilePrefixes.find((prefix) => listenedKey.startsWith(prefix));
+              if (matchedPrefix) {
+                const profId = listenedKey.slice(matchedPrefix.length);
+                if (!activeIds.has(profId)) {
+                  unlistenKey(listenedKey);
+                }
+              }
+            }
             data.items.forEach(profile => {
               listenToKey(`${MY_LIST_KEY}_${profile.id}`);
               listenToKey(`${WATCHED_HISTORY_KEY}_${profile.id}`);
@@ -357,7 +386,9 @@ export function savePlaybackProgress(payload, options = {}) {
                     ? { ...item, completed: true, progressPct: 100 }
                     : item
             );
-            localStorage.setItem(getScopedKey(WATCHED_HISTORY_KEY), JSON.stringify(history));
+            const scopedHistoryKey = getScopedKey(WATCHED_HISTORY_KEY);
+            localStorage.setItem(scopedHistoryKey, JSON.stringify(history));
+            syncToFirestore(scopedHistoryKey, history);
             notifyStorageUpdated('WatchedHistory');
 
             return { status: 'completed', progressPct: 100, syncedRemote: true };

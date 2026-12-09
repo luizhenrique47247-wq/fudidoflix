@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Play, Clapperboard, Plus, Check, Eye, Loader2, Star } from 'lucide-react';
+import { X, Play, Info, Clapperboard, Plus, Check, Eye, Loader2, Star } from 'lucide-react';
 import { fetchTMDB, IMG_BASE_URL, IMG_POSTER_URL } from '../services/api';
 import * as Storage from '../services/storageService';
 import AgeRatingBadge from './AgeRatingBadge';
@@ -22,6 +22,7 @@ export default function DetailsModal({
   const [titleLogo, setTitleLogo] = useState(null);
   const [ageRating, setAgeRating] = useState('L');
   const [isInList, setIsInList] = useState(false);
+  const [savedProgress, setSavedProgress] = useState(null);
   const [loading, setLoading] = useState(true);
   const [seasonsData, setSeasonsData] = useState([]);
   const [selectedSeason, setSelectedSeason] = useState('');
@@ -30,6 +31,7 @@ export default function DetailsModal({
   const [similarItems, setSimilarItems] = useState([]);
 
   const modalScrollRef = useRef(null);
+  const episodesReqRef = useRef(0);
 
   useEffect(() => {
     const origBody = document.body.style.overflow;
@@ -58,7 +60,10 @@ export default function DetailsModal({
     modalScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
 
     const handleStorageSync = () => {
-      if (!cancelled) setIsInList(Storage.isItemInMyList(id, type));
+      if (!cancelled) {
+        setIsInList(Storage.isItemInMyList(id, type));
+        setSavedProgress(Storage.getPlaybackProgress(id, type));
+      }
     };
     window.addEventListener('fudidoFlixStorageUpdated', handleStorageSync);
 
@@ -68,22 +73,19 @@ export default function DetailsModal({
       setSimilarItems([]);
       setSeasonsData([]);
       setEpisodes([]);
+      setSavedProgress(Storage.getPlaybackProgress(id, type));
+
+      const certEndpoint =
+        type === 'movie' ? `/movie/${id}/release_dates` : `/tv/${id}/content_ratings`;
 
       try {
-        const [detailsData, creditsData, imagesData, similarData] = await Promise.all([
+        const [detailsData, creditsData, imagesData, similarData, certData] = await Promise.all([
           fetchTMDB(`/${type}/${id}`),
           fetchTMDB(`/${type}/${id}/credits`),
           fetchTMDB(`/${type}/${id}/images?include_image_language=pt,en,null`),
-          fetchTMDB(`/${type}/${id}/similar`)
+          fetchTMDB(`/${type}/${id}/similar`),
+          fetchTMDB(certEndpoint)
         ]);
-        if (cancelled) return;
-
-        let certData = null;
-        if (type === 'movie') {
-          certData = await fetchTMDB(`/movie/${id}/release_dates`);
-        } else {
-          certData = await fetchTMDB(`/tv/${id}/content_ratings`);
-        }
         if (cancelled) return;
 
         setDetails(detailsData);
@@ -92,16 +94,17 @@ export default function DetailsModal({
 
         if (similarData?.results?.length > 0) {
           setSimilarItems(
-            similarData.results.filter((item) => item.backdrop_path || item.poster_path).slice(0, 9)
+            similarData.results.filter((item) => item.backdrop_path || item.poster_path).slice(0, 8)
           );
         } else {
-          const recData = await fetchTMDB(`/${type}/${id}/recommendations`);
-          if (cancelled) return;
-          setSimilarItems(
-            (recData?.results || [])
-              .filter((item) => item.backdrop_path || item.poster_path)
-              .slice(0, 9)
-          );
+          fetchTMDB(`/${type}/${id}/recommendations`).then((recData) => {
+            if (cancelled) return;
+            setSimilarItems(
+              (recData?.results || [])
+                .filter((item) => item.backdrop_path || item.poster_path)
+                .slice(0, 8)
+            );
+          });
         }
 
         if (imagesData?.logos?.length > 0) {
@@ -132,12 +135,15 @@ export default function DetailsModal({
           );
           setSeasonsData(validSeasons);
           if (validSeasons.length > 0) {
-            const firstSeasonNum = validSeasons[0].season_number;
-            setSelectedSeason(firstSeasonNum.toString());
-            const epData = await fetchTMDB(`/tv/${id}/season/${firstSeasonNum}`);
-            if (!cancelled) {
-              setEpisodes(epData?.episodes || []);
-            }
+            const latestSaved = Storage.getPlaybackProgress(id, type);
+            const savedSeasonMatch = validSeasons.find(
+              (s) => s.season_number === Number(latestSaved?.season)
+            );
+            const initialSeasonNum = savedSeasonMatch
+              ? savedSeasonMatch.season_number
+              : validSeasons[0].season_number;
+            setSelectedSeason(initialSeasonNum.toString());
+            fetchEpisodes(id, initialSeasonNum);
           }
         }
       } catch (error) {
@@ -154,20 +160,26 @@ export default function DetailsModal({
     loadData();
     return () => {
       cancelled = true;
+      episodesReqRef.current += 1;
       window.removeEventListener('fudidoFlixStorageUpdated', handleStorageSync);
     };
   }, [id, type]);
 
   const fetchEpisodes = async (seriesId, seasonNum) => {
+    const reqId = ++episodesReqRef.current;
     setLoadingEpisodes(true);
     try {
       const data = await fetchTMDB(`/tv/${seriesId}/season/${seasonNum}`);
+      if (reqId !== episodesReqRef.current) return;
       setEpisodes(data?.episodes || []);
     } catch (e) {
+      if (reqId !== episodesReqRef.current) return;
       console.error('Erro ao buscar episódios:', e);
       setEpisodes([]);
     } finally {
-      setLoadingEpisodes(false);
+      if (reqId === episodesReqRef.current) {
+        setLoadingEpisodes(false);
+      }
     }
   };
 
@@ -215,8 +227,15 @@ export default function DetailsModal({
 
   const handlePlayClick = () => {
     if (!details) return;
-    const seasonNum = type === 'tv' ? parseInt(selectedSeason, 10) || 1 : null;
-    const episodeNum = type === 'tv' ? (episodes.length > 0 ? episodes[0].episode_number : 1) : null;
+    const hasResume = savedProgress && Number(savedProgress.progressPct || 0) < 90;
+    const seasonNum =
+      type === 'tv'
+        ? Number(hasResume && savedProgress.season ? savedProgress.season : selectedSeason) || 1
+        : null;
+    const episodeNum =
+      type === 'tv'
+        ? Number(hasResume && savedProgress.episode ? savedProgress.episode : episodes[0]?.episode_number || 1)
+        : null;
 
     onPlay(details.id, type, seasonNum, episodeNum, buildPlayPayload());
     onClose();
@@ -234,8 +253,36 @@ export default function DetailsModal({
     label: `Temporada ${season.season_number} (${season.episode_count} episódios)`
   }));
 
+  const hasResume = Boolean(
+    savedProgress &&
+      ((savedProgress.currentTime >= 60 && Number(savedProgress.progressPct || 0) < 90) ||
+        (type === 'tv' && savedProgress.season && savedProgress.episode))
+  );
+  const resumeRemainingMins =
+    hasResume && savedProgress.duration > 0 && savedProgress.currentTime >= 0
+      ? Math.max(1, Math.ceil((savedProgress.duration - savedProgress.currentTime) / 60))
+      : null;
+  const playLabel = hasResume
+    ? type === 'tv' && savedProgress.season && savedProgress.episode
+      ? `Continuar T${savedProgress.season}·E${String(savedProgress.episode).padStart(2, '0')}`
+      : resumeRemainingMins
+      ? `Continuar • ${resumeRemainingMins}m`
+      : 'Continuar'
+    : 'Assistir';
+
+  const primaryYear = (details?.release_date || details?.first_air_date || '').substring(0, 4);
+  const relevancePct =
+    details?.vote_average && Number(details.vote_average) > 0
+      ? Math.round(Number(details.vote_average) * 10)
+      : null;
+
   return (
-    <div className="fixed inset-0 z-[100] details-modal-backdrop flex justify-center items-start overflow-y-auto pt-4 sm:pt-8 md:pt-10 px-2 sm:px-4 pb-8 animate-fade-in">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={details ? details.title || details.name : 'Detalhes do título'}
+      className="fixed inset-0 z-[100] details-modal-backdrop flex justify-center items-start overflow-y-auto pt-4 sm:pt-8 md:pt-10 px-2 sm:px-4 pb-8 animate-fade-in"
+    >
       <div className="fixed inset-0" onClick={onClose} />
 
       <div
@@ -294,7 +341,7 @@ export default function DetailsModal({
                       className="flex items-center gap-2 px-6 sm:px-7 py-2.5 bg-white hover:bg-white/80 active:scale-[0.98] text-black font-bold rounded-[4px] transition-all text-sm sm:text-base cursor-pointer shadow-lg"
                     >
                       <Play className="w-5 h-5 fill-black stroke-black" />
-                      <span>Assistir</span>
+                      <span>{playLabel}</span>
                     </button>
 
                     <button
@@ -330,32 +377,32 @@ export default function DetailsModal({
               <div className="px-6 sm:px-10 md:px-12 py-6 grid grid-cols-1 md:grid-cols-3 gap-8">
                 <div className="md:col-span-2 space-y-4">
                   <div className="flex flex-wrap items-center gap-2.5 text-sm font-semibold">
-                    <span className="text-[#46d369] font-bold">
-                      {Math.round((details.vote_average || 8.5) * 10)}% relevante
-                    </span>
+                    {relevancePct !== null && (
+                      <span className="text-[#46d369] font-bold">{relevancePct}% relevante</span>
+                    )}
 
-                    <span className="text-zinc-300 font-medium">
-                      {(details.release_date || details.first_air_date || '2026').substring(0, 4)}
-                    </span>
+                    {primaryYear && (
+                      <span className="text-zinc-300 font-medium">{primaryYear}</span>
+                    )}
 
-                    <span className="text-zinc-300 font-medium">
-                      {type === 'movie'
-                        ? details.runtime
+                    {(type === 'movie' ? Boolean(details.runtime) : Boolean(details.number_of_seasons)) && (
+                      <span className="text-zinc-300 font-medium">
+                        {type === 'movie'
                           ? `${Math.floor(details.runtime / 60)}h ${details.runtime % 60}min`
-                          : '2h 00min'
-                        : details.number_of_seasons
-                        ? `${details.number_of_seasons} ${
-                            details.number_of_seasons === 1 ? 'temporada' : 'temporadas'
-                          }`
-                        : '1 temporada'}
-                    </span>
+                          : `${details.number_of_seasons} ${
+                              details.number_of_seasons === 1 ? 'temporada' : 'temporadas'
+                            }`}
+                      </span>
+                    )}
 
                     <AgeRatingBadge rating={ageRating} />
 
-                    <div className="inline-flex items-center gap-1 text-amber-400 font-bold text-xs bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-[3px] select-none">
-                      <Star className="w-3 h-3 fill-amber-400 stroke-amber-400" />
-                      <span>{details.vote_average ? details.vote_average.toFixed(1) : '8.2'}</span>
-                    </div>
+                    {details.vote_average > 0 && (
+                      <div className="inline-flex items-center gap-1 text-amber-400 font-bold text-xs bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-[3px] select-none">
+                        <Star className="w-3 h-3 fill-amber-400 stroke-amber-400" />
+                        <span>{details.vote_average.toFixed(1)}</span>
+                      </div>
+                    )}
 
                     <span className="border border-white/40 text-zinc-300 text-[10px] px-1.5 py-0.5 rounded-[2px] font-bold leading-none select-none">
                       HD
@@ -528,11 +575,14 @@ export default function DetailsModal({
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5 sm:gap-4">
                     {similarItems.map((item) => {
-                      const itemYear = (item.release_date || item.first_air_date || '2026').substring(
+                      const itemYear = (item.release_date || item.first_air_date || '').substring(
                         0,
                         4
                       );
-                      const itemRelevance = Math.round((item.vote_average || 8.2) * 10);
+                      const itemRelevance =
+                        item.vote_average && Number(item.vote_average) > 0
+                          ? Math.round(Number(item.vote_average) * 10)
+                          : null;
                       const posterPath = item.poster_path || item.backdrop_path;
 
                       return (
@@ -555,20 +605,26 @@ export default function DetailsModal({
                               />
                             )}
                             <div className="absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-[#232328] via-black/40 to-transparent" />
-                            <span className="absolute top-2 right-2 text-[11px] font-semibold text-white bg-black/75 px-1.5 py-0.5 rounded-[2px] border border-white/10">
-                              {itemYear}
-                            </span>
+                            {itemYear && (
+                              <span className="absolute top-2 right-2 text-[11px] font-semibold text-white bg-black/75 px-1.5 py-0.5 rounded-[2px] border border-white/10">
+                                {itemYear}
+                              </span>
+                            )}
 
                             <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/40">
                               <div className="w-11 h-11 rounded-full border-2 border-white bg-black/65 text-white flex items-center justify-center shadow-xl">
-                                <Play className="w-5 h-5 fill-white ml-0.5" />
+                                <Info className="w-5 h-5" />
                               </div>
                             </div>
                           </div>
 
                           <div className="p-3 space-y-1.5 flex-1 flex flex-col">
                             <div className="flex items-center justify-between text-xs font-semibold">
-                              <span className="text-[#46d369]">{itemRelevance}% relevante</span>
+                              {itemRelevance !== null ? (
+                                <span className="text-[#46d369]">{itemRelevance}% relevante</span>
+                              ) : (
+                                <span className="text-zinc-400">Recomendado</span>
+                              )}
                               <span className="border border-white/35 text-zinc-300 px-1 py-0.5 rounded-[2px] text-[9px] leading-none font-bold">
                                 HD
                               </span>

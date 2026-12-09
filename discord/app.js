@@ -30,7 +30,7 @@ const FIREBASE_CONFIG = {
 
 const DATA_COLLECTION = 'fudidoflix_data';
 const ADMIN_EMAIL = 'admin@fudidoflix.app';
-const HYPERBEAM_DEFAULT_API_KEY = 'sk_live_32jD_MopTyCDqizIviENzu3NxtocjYSu8cN3xhXRoTE';
+const HYPERBEAM_DEFAULT_API_KEY = '';
 const STALE_PEER_MS = 26000;
 const HEARTBEAT_MS = 8000;
 const TMDB_API_KEY = '04c35731a5ee918f014970082a0088b1';
@@ -317,11 +317,12 @@ const state = {
   unreadChatCount: 0,
 
   // Volumes & Devices
-  movieVolume: Number((!IS_LOOPBACK_TEST && localStorage.getItem('cinema_movie_vol')) ?? 100),
-  partnerVoiceVolume: Number((!IS_LOOPBACK_TEST && localStorage.getItem('cinema_voice_vol')) ?? 100),
+  movieVolume: IS_LOOPBACK_TEST ? 100 : Number(localStorage.getItem('cinema_movie_vol') ?? 100),
+  partnerVoiceVolume: IS_LOOPBACK_TEST ? 100 : Number(localStorage.getItem('cinema_voice_vol') ?? 100),
   selectedMicId: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_mic_id')) || '',
   selectedCamId: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_cam_id')) || '',
   selectedSpeakerId: (!IS_LOOPBACK_TEST && localStorage.getItem('cinema_speaker_id')) || '',
+  mutedByDeafen: false,
 
   // Extensão Plus: Audio Ducking e Anti-Sleep
   extReady: Boolean(typeof document !== 'undefined' && document.documentElement.dataset.fudidoFlixSyncExt),
@@ -581,10 +582,35 @@ function showToast(msg) {
   toastTimer = setTimeout(() => el.toast.classList.remove('show'), 3800);
 }
 
+async function applySpeakerSink(deviceId = state.selectedSpeakerId) {
+  if (!deviceId) return;
+  for (const aud of [el.remoteMicAudio, el.remoteScreenAudio]) {
+    if (aud && typeof aud.setSinkId === 'function') {
+      try {
+        await aud.setSinkId(deviceId);
+      } catch {
+        // Ignore sink switch errors
+      }
+    }
+  }
+  if (state.audioCtx && typeof state.audioCtx.setSinkId === 'function') {
+    try {
+      await state.audioCtx.setSinkId(deviceId);
+    } catch {
+      // Ignore AudioContext sink errors
+    }
+  }
+}
+
 function getAudioCtx() {
   if (!state.audioCtx) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (Ctx) state.audioCtx = new Ctx();
+    if (Ctx) {
+      state.audioCtx = new Ctx();
+      if (state.selectedSpeakerId && typeof state.audioCtx.setSinkId === 'function') {
+        state.audioCtx.setSinkId(state.selectedSpeakerId).catch(() => {});
+      }
+    }
   }
   if (state.audioCtx && state.audioCtx.state === 'suspended') {
     state.audioCtx.resume().catch(() => {});
@@ -1599,7 +1625,10 @@ function setupDataChannel(dc) {
       const reqSeq = Number(msg.payload?.requestRenegSeq || 0);
       if (reqSeq > state.handledRenegReqSeq) {
         state.handledRenegReqSeq = reqSeq;
-        offererRenegotiate({ remoteWantsVideo: Boolean(msg.payload?.wantsVideo) });
+        offererRenegotiate({
+          remoteWantsVideo: Boolean(msg.payload?.wantsVideo),
+          iceRestart: Boolean(msg.payload?.iceRestart)
+        });
       }
     } else if (msg.type === 'reconnect_request' && state.callRole === 'offerer' && state.remotePeerId) {
       const reqSeq = Number(msg.payload?.requestReconnectSeq || 0);
@@ -1815,7 +1844,7 @@ function attachCallPcCommonHandlers(pc, remotePeerId, callId) {
           if (state.callRole === 'offerer') {
             offererRenegotiate({ iceRestart: true });
           } else {
-            requestAnswererRenegotiation();
+            requestAnswererRenegotiation({ iceRestart: true });
           }
         }, 5000);
       }
@@ -1956,7 +1985,7 @@ async function syncAnswererTransceivers(pc) {
   }
 }
 
-async function requestAnswererRenegotiation() {
+async function requestAnswererRenegotiation({ iceRestart = false } = {}) {
   if (!state.inCall || state.callRole !== 'answerer' || !state.callRemotePeerId) return;
   state.answererRenegReqSeq += 1;
   const seq = state.answererRenegReqSeq;
@@ -1966,9 +1995,14 @@ async function requestAnswererRenegotiation() {
     answererId: state.user.id,
     requestRenegSeq: seq,
     wantsVideo: state.isCameraOn,
+    wantIceRestart: Boolean(iceRestart),
     updatedAt: Date.now()
   };
-  sendControlMessage('reneg_request', { requestRenegSeq: seq, wantsVideo: state.isCameraOn });
+  sendControlMessage('reneg_request', {
+    requestRenegSeq: seq,
+    wantsVideo: state.isCameraOn,
+    iceRestart: Boolean(iceRestart)
+  });
   await transport.setDoc(callAnswerDocKey(), payload, { merge: true }).catch(() => {});
 }
 
@@ -2066,6 +2100,9 @@ async function startOffererCall(remotePeerId) {
         if (reqReneg > state.handledRenegReqSeq) {
           state.handledRenegReqSeq = reqReneg;
           state.callRemoteWantsVideo = Boolean(ans.wantsVideo);
+          if (ans.wantIceRestart) {
+            state.callPendingIceRestart = true;
+          }
           state.callPendingReneg = true;
         }
 
@@ -2751,7 +2788,7 @@ function subscribeRoom() {
         if (state.pinnedUser === 'remote') togglePinSwap('remote');
         updateRtcStatusUI('Aguardando parceiro...', 'waiting');
         applyRemoteMediaRender();
-      } else if (partnerId && !state.callPc) {
+      } else if (partnerId && !state.callPc && !state.callSignalUnsub) {
         startCallWithPartner(partnerId);
         if (state.isScreenSharing && state.localScreenStream) {
           startScreenBroadcastToViewer(partnerId);
@@ -2919,17 +2956,6 @@ function stopPrecheckMic() {
     state.micAnalyserStop();
     state.micAnalyserStop = null;
   }
-  if (state.remoteSpeechAnalyserStop) {
-    state.remoteSpeechAnalyserStop();
-    state.remoteSpeechAnalyserStop = null;
-  }
-  state.remoteSpeakingDc = false;
-  state.remoteSpeakingAudio = false;
-  if (el.localTabMonitorAudio) {
-    el.localTabMonitorAudio.pause();
-    el.localTabMonitorAudio.srcObject = null;
-  }
-  state.screenCaptureSource = null;
   if (state.precheckStream) {
     stopSyntheticHelper(state.precheckStream);
     state.precheckStream.getTracks().forEach((t) => t.stop());
@@ -3058,6 +3084,7 @@ async function leaveCall() {
   }
 
   const wasBroadcaster = state.isScreenSharing || state.screenRole === 'broadcaster';
+  const prevRole = state.callRole;
 
   [state.localMicStream, state.localCamStream, state.localScreenStream].forEach((s) => {
     if (s) {
@@ -3090,11 +3117,11 @@ async function leaveCall() {
   state.isScreenSharing = false;
   state.hasScreenAudio = false;
   state.isDeafened = false;
+  state.mutedByDeafen = false;
   updatePartnerSpeakingState();
   syncCallStateToExtension();
 
   try {
-    const prevRole = state.callRole;
     await transport.updateDoc(presenceDocKey(), {
       [`peers.${state.user.id}`]: transport.deleteFieldSentinel()
     });
@@ -3132,7 +3159,7 @@ async function leaveCall() {
 // ============================================================================
 // CONTROLES DE MÍDIA EM CHAMADA (MIC, CÂMERA E TELA INDEPENDENTES)
 // ============================================================================
-async function toggleMute() {
+async function toggleMute(silent = false) {
   if (!state.inCall) return;
 
   if (!state.localMicStream) {
@@ -3167,7 +3194,10 @@ async function toggleMute() {
     });
   }
 
-  playSfx(state.isMuted ? 'mute' : 'unmute');
+  if (!silent) {
+    state.mutedByDeafen = false;
+    playSfx(state.isMuted ? 'mute' : 'unmute');
+  }
   el.toggleMicBtn.classList.toggle('muted', state.isMuted);
   if (el.localMutedBadge) el.localMutedBadge.style.display = state.isMuted ? 'inline-block' : 'none';
   syncStateToPartner();
@@ -3180,8 +3210,20 @@ function toggleDeafen() {
   applyAudioVolumes();
   playSfx(state.isDeafened ? 'mute' : 'unmute');
 
-  if (state.isDeafened && !state.isMuted) {
-    toggleMute();
+  if (state.isDeafened) {
+    if (!state.isMuted) {
+      state.mutedByDeafen = true;
+      toggleMute(true);
+    } else {
+      syncStateToPartner();
+    }
+  } else if (state.mutedByDeafen) {
+    state.mutedByDeafen = false;
+    if (state.isMuted) {
+      toggleMute(true);
+    } else {
+      syncStateToPartner();
+    }
   } else {
     syncStateToPartner();
   }
@@ -3689,7 +3731,13 @@ if (IS_LOOPBACK_TEST) {
 // MODAIS E EVENT LISTENERS
 // ============================================================================
 function init() {
+  try {
+    localStorage.removeItem('hyperbeam_embed_url');
+  } catch {
+    // Ignore storage error
+  }
   applyAudioVolumes();
+  applySpeakerSink();
   updateProfileVisuals();
   populateDeviceSelects();
   loadLobbyAmbientBackdrop();
@@ -3791,9 +3839,7 @@ function init() {
   syncCallStateToExtension();
   el.chooseVirtualBrowserCard.addEventListener('click', async () => {
     el.projectionChoiceModal.style.display = 'none';
-    const savedUrl = localStorage.getItem('hyperbeam_embed_url') || '';
     const apiKey = (localStorage.getItem('hyperbeam_api_key') || HYPERBEAM_DEFAULT_API_KEY).trim();
-    if (savedUrl) return mountVirtualBrowser(savedUrl, true);
     if (apiKey) {
       showToast('⏳ Conectando ao Chrome Virtual...');
       try {
@@ -3805,7 +3851,7 @@ function init() {
       }
     }
     el.hbApiKeyInput.value = apiKey;
-    el.hbEmbedUrlInput.value = savedUrl;
+    el.hbEmbedUrlInput.value = '';
     el.hyperbeamConfigModal.style.display = 'flex';
   });
 
@@ -3816,8 +3862,12 @@ function init() {
     const embedUrl = el.hbEmbedUrlInput.value.trim();
     el.hyperbeamConfigModal.style.display = 'none';
     if (embedUrl) {
-      localStorage.setItem('hyperbeam_embed_url', embedUrl);
       mountVirtualBrowser(embedUrl, true);
+      return;
+    }
+    if (!apiKey) {
+      showToast('Informe a API Key do Hyperbeam ou cole o link Embed.');
+      el.hyperbeamConfigModal.style.display = 'flex';
       return;
     }
     localStorage.setItem('hyperbeam_api_key', apiKey);
@@ -3877,8 +3927,12 @@ function init() {
     e.preventDefault();
     const txt = el.chatInput.value.trim();
     if (!txt) return;
+    const sent = sendControlMessage('chat', { sender: getMyDisplayName(), text: txt });
+    if (!sent) {
+      showToast('⚠️ Aguardando conexão P2P para enviar mensagem.');
+      return;
+    }
     appendChatMessage(getMyDisplayName(), txt, true);
-    sendControlMessage('chat', { sender: getMyDisplayName(), text: txt });
     el.chatInput.value = '';
   });
   el.quickReactionsBar.querySelectorAll('.react-btn').forEach((btn) => {
@@ -3950,6 +4004,7 @@ function init() {
         }
         if (state.micAnalyserStop) state.micAnalyserStop();
         state.micAnalyserStop = attachVuMeter(state.localMicStream, el.activeMicVuFill, (speaking) => {
+          state.isSpeaking = speaking;
           el.localTile.classList.toggle('speaking', speaking);
           sendControlMessage('speaking', { speaking });
         });
@@ -3972,15 +4027,7 @@ function init() {
   el.speakerSelect.addEventListener('change', async (e) => {
     state.selectedSpeakerId = e.target.value;
     if (!IS_LOOPBACK_TEST) localStorage.setItem('cinema_speaker_id', state.selectedSpeakerId);
-    for (const aud of [el.remoteMicAudio, el.remoteScreenAudio]) {
-      if (aud && typeof aud.setSinkId === 'function' && state.selectedSpeakerId) {
-        try {
-          await aud.setSinkId(state.selectedSpeakerId);
-        } catch {
-          // Ignore sink switch errors
-        }
-      }
-    }
+    await applySpeakerSink(state.selectedSpeakerId);
     showToast('🔊 Saída de áudio atualizada!');
   });
 

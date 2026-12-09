@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Dices,
   Disc,
@@ -172,36 +172,40 @@ const CONSOLE_MODES = [
 ];
 
 const ConfettiExplosion = () => {
-  const particles = Array.from({ length: 110 });
-  const colors = ['#E50914', '#FFD700', '#FF4081', '#FFFFFF', '#FF9100', '#46d369'];
+  const particles = useMemo(() => {
+    const colors = ['#E50914', '#FFD700', '#FF4081', '#FFFFFF', '#FF9100', '#46d369'];
+    return Array.from({ length: 110 }).map((_, i) => {
+      const size = Math.floor(Math.random() * 7) + 5;
+      return {
+        left: Math.random() * 100,
+        color: colors[i % colors.length],
+        animationDelay: (Math.random() * 1.1).toFixed(2),
+        animationDuration: (2.2 + Math.random() * 2.0).toFixed(2),
+        size,
+        height: size * (Math.random() > 0.4 ? 1.7 : 1),
+        initialRotation: Math.floor(Math.random() * 360)
+      };
+    });
+  }, []);
 
   return (
     <div className="fixed inset-0 pointer-events-none z-[200] overflow-hidden">
-      {particles.map((_, i) => {
-        const left = Math.random() * 100;
-        const color = colors[i % colors.length];
-        const animationDelay = (Math.random() * 1.1).toFixed(2);
-        const animationDuration = (2.2 + Math.random() * 2.0).toFixed(2);
-        const size = Math.floor(Math.random() * 7) + 5;
-        const initialRotation = Math.floor(Math.random() * 360);
-
-        return (
-          <div
-            key={i}
-            className="absolute rounded-sm animate-confetti-fall"
-            style={{
-              left: `${left}%`,
-              top: '-30px',
-              width: `${size}px`,
-              height: `${size * (Math.random() > 0.4 ? 1.7 : 1)}px`,
-              backgroundColor: color,
-              animationDelay: `${animationDelay}s`,
-              animationDuration: `${animationDuration}s`,
-              transform: `rotate(${initialRotation}deg)`
-            }}
-          />
-        );
-      })}
+      {particles.map((p, i) => (
+        <div
+          key={i}
+          className="absolute rounded-sm animate-confetti-fall"
+          style={{
+            left: `${p.left}%`,
+            top: '-30px',
+            width: `${p.size}px`,
+            height: `${p.height}px`,
+            backgroundColor: p.color,
+            animationDelay: `${p.animationDelay}s`,
+            animationDuration: `${p.animationDuration}s`,
+            transform: `rotate(${p.initialRotation}deg)`
+          }}
+        />
+      ))}
     </div>
   );
 };
@@ -230,14 +234,12 @@ export default function Sorte({ openDetails, openPlayer }) {
     const syncCounts = () => {
       setMyListCount(Storage.getMyList()?.length || 0);
       const prof = Storage.getActiveProfile();
+      const myName = (prof?.name || '').trim().toLowerCase();
       const allRecs = Storage.getLoveRecommendations() || [];
       const filtered = allRecs.filter((rec) => {
         if (!prof) return true;
-        return (
-          !rec.targetProfileName ||
-          rec.targetProfileName === prof.name ||
-          rec.targetProfileName === 'Todos'
-        );
+        const target = (rec.targetProfileName || 'Todos').trim().toLowerCase();
+        return !rec.targetProfileName || target === myName || target === 'todos';
       });
       setReceivedLove(filtered);
     };
@@ -259,6 +261,8 @@ export default function Sorte({ openDetails, openPlayer }) {
   const [spinTick, setSpinTick] = useState(0);
   const [slotWinner, setSlotWinner] = useState(null);
   const [leverPulled, setLeverPulled] = useState(false);
+  const slotSpinTimerRef = useRef(null);
+  const leverTimerRef = useRef(null);
 
   useEffect(() => {
     if (!isSlotSpinning) return;
@@ -270,13 +274,19 @@ export default function Sorte({ openDetails, openPlayer }) {
 
   const spinSlotMachine = async (overrideFilter = null) => {
     if (isSlotSpinning) return;
+    if (slotSpinTimerRef.current) clearTimeout(slotSpinTimerRef.current);
+    if (leverTimerRef.current) clearTimeout(leverTimerRef.current);
+
     const activeF = overrideFilter || surpriseFilter;
     setIsSlotSpinning(true);
     setLeverPulled(true);
     setSlotWinner(null);
     setShowConfetti(false);
 
-    setTimeout(() => setLeverPulled(false), 380);
+    leverTimerRef.current = setTimeout(() => {
+      leverTimerRef.current = null;
+      setLeverPulled(false);
+    }, 380);
 
     try {
       let chosenType = activeF;
@@ -302,7 +312,8 @@ export default function Sorte({ openDetails, openPlayer }) {
         }
       }
 
-      setTimeout(() => {
+      slotSpinTimerRef.current = setTimeout(() => {
+        slotSpinTimerRef.current = null;
         setIsSlotSpinning(false);
         if (selected) {
           setSlotWinner(selected);
@@ -328,6 +339,9 @@ export default function Sorte({ openDetails, openPlayer }) {
   const [rouletteRotation, setRouletteRotation] = useState(0);
 
   const canvasRef = useRef(null);
+  const rouletteSpinTimerRef = useRef(null);
+  const rouletteSearchTimerRef = useRef(null);
+  const rouletteSearchReqRef = useRef(0);
   const spinDuration = 5400;
   const sliceColors = ['#E50914', '#222229', '#990a12', '#17171d'];
 
@@ -373,7 +387,11 @@ export default function Sorte({ openDetails, openPlayer }) {
       const angle = i * arcSize - Math.PI / 2;
 
       ctx.beginPath();
-      ctx.fillStyle = sliceColors[i % (n % 2 === 0 ? 2 : 4)];
+      let colorIdx = i % (n % 2 === 0 ? 2 : 4);
+      if (n > 2 && i === n - 1 && colorIdx === 0) {
+        colorIdx = 2;
+      }
+      ctx.fillStyle = sliceColors[colorIdx];
       ctx.moveTo(center, center);
       ctx.arc(center, center, radius, angle, angle + arcSize);
       ctx.closePath();
@@ -420,8 +438,15 @@ export default function Sorte({ openDetails, openPlayer }) {
     }
     const map = new Map();
     [...rouletteItems, ...myList].forEach((item) => map.set(item.id, item));
-    setRouletteItems(Array.from(map.values()).slice(0, 12));
-    showToast(`${Math.min(12, myList.length)} títulos carregados da Minha Lista.`, 'success');
+    const next = Array.from(map.values()).slice(0, 16);
+    const addedCount = Math.max(0, next.length - rouletteItems.length);
+    setRouletteItems(next);
+    showToast(
+      addedCount > 0
+        ? `${addedCount} ${addedCount === 1 ? 'título adicionado' : 'títulos adicionados'} da Minha Lista.`
+        : 'Sua Minha Lista já está carregada na roleta (máx. 16).',
+      'success'
+    );
   };
 
   const fillRouletteTrending = () => {
@@ -441,29 +466,39 @@ export default function Sorte({ openDetails, openPlayer }) {
     showToast('Roleta preenchida com os sucessos da semana!', 'success');
   };
 
-  const handleRouletteSearch = async (e) => {
+  const handleRouletteSearch = (e) => {
     const query = e.target.value;
     setRouletteSearchQuery(query);
-    if (query.length < 2) {
+    if (rouletteSearchTimerRef.current) clearTimeout(rouletteSearchTimerRef.current);
+    if (query.trim().length < 2) {
+      rouletteSearchReqRef.current += 1;
       setRouletteSearchResults([]);
       return;
     }
-    try {
-      const data = await fetchTMDB(`/search/multi?query=${encodeURIComponent(query)}`);
-      if (data?.results) {
-        setRouletteSearchResults(
-          data.results
-            .filter((i) => (i.media_type === 'movie' || i.media_type === 'tv') && i.poster_path)
-            .slice(0, 5)
-        );
+    const reqId = ++rouletteSearchReqRef.current;
+    rouletteSearchTimerRef.current = setTimeout(async () => {
+      try {
+        const data = await fetchTMDB(`/search/multi?query=${encodeURIComponent(query.trim())}`);
+        if (reqId !== rouletteSearchReqRef.current) return;
+        if (data?.results) {
+          setRouletteSearchResults(
+            data.results
+              .filter((i) => (i.media_type === 'movie' || i.media_type === 'tv') && i.poster_path)
+              .slice(0, 5)
+          );
+        }
+      } catch (err) {
+        console.error(err);
       }
-    } catch (err) {
-      console.error(err);
-    }
+    }, 300);
   };
 
   const addItemToRoulette = (item) => {
     if (rouletteItems.some((i) => i.id === item.id)) return;
+    if (rouletteItems.length >= 16) {
+      showToast('Limite de 16 títulos na roleta atingido.', 'info');
+      return;
+    }
     const itemData = {
       id: item.id,
       type: item.media_type || (item.title ? 'movie' : 'tv'),
@@ -489,6 +524,7 @@ export default function Sorte({ openDetails, openPlayer }) {
       showToast('Adicione pelo menos 2 títulos ou preencha a roleta!', 'info');
       return;
     }
+    if (rouletteSpinTimerRef.current) clearTimeout(rouletteSpinTimerRef.current);
 
     setIsRouletteSpinning(true);
     setRouletteWinner(null);
@@ -505,7 +541,8 @@ export default function Sorte({ openDetails, openPlayer }) {
 
     setRouletteRotation(targetRotation);
 
-    setTimeout(() => {
+    rouletteSpinTimerRef.current = setTimeout(() => {
+      rouletteSpinTimerRef.current = null;
       setIsRouletteSpinning(false);
       setRouletteWinner(rouletteItems[winningIndex]);
       setShowConfetti(true);
@@ -524,6 +561,23 @@ export default function Sorte({ openDetails, openPlayer }) {
   const [dueloChampion, setDueloChampion] = useState(null);
   const [loadingDuelo, setLoadingDuelo] = useState(false);
 
+  const shuffleArray = (arr) => {
+    const copy = [...arr];
+    for (let i = copy.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  };
+
+  const snapPowerOfTwo = (len, target) => {
+    const capped = Math.min(len, target);
+    if (capped >= 16) return 16;
+    if (capped >= 8) return 8;
+    if (capped >= 4) return 4;
+    return 0;
+  };
+
   const startDueloTournament = async () => {
     setLoadingDuelo(true);
     setDueloChampion(null);
@@ -536,8 +590,8 @@ export default function Sorte({ openDetails, openPlayer }) {
           setLoadingDuelo(false);
           return;
         }
-        const shuffled = [...list].sort(() => Math.random() - 0.5);
-        const cap = shuffled.length >= 8 ? 8 : 4;
+        const shuffled = shuffleArray(list);
+        const cap = snapPowerOfTwo(shuffled.length, Math.max(dueloCount, 8));
         setDueloItems(shuffled.slice(0, cap));
         setNextRoundWinners([]);
         setMatchIndex(0);
@@ -554,12 +608,14 @@ export default function Sorte({ openDetails, openPlayer }) {
       );
 
       if (data?.results) {
-        const valid = data.results
-          .filter((item) => item.poster_path)
-          .slice(0, dueloCount)
-          .map((item) => ({ ...item, mediaType: apiType }));
-        if (valid.length >= 4) {
-          setDueloItems(valid);
+        const validPool = shuffleArray(
+          data.results
+            .filter((item) => item.poster_path)
+            .map((item) => ({ ...item, mediaType: apiType }))
+        );
+        const bracketSize = snapPowerOfTwo(validPool.length, dueloCount);
+        if (bracketSize >= 4) {
+          setDueloItems(validPool.slice(0, bracketSize));
           setNextRoundWinners([]);
           setMatchIndex(0);
           setDueloStage('playing');
@@ -607,6 +663,8 @@ export default function Sorte({ openDetails, openPlayer }) {
   const [loadingActorMovies, setLoadingActorMovies] = useState(false);
   const [discoverPage, setDiscoverPage] = useState(0);
 
+  const actorSearchTimerRef = useRef(null);
+  const actorSearchReqRef = useRef(0);
   const ITEMS_PER_DISCOVER_PAGE = 6;
 
   useEffect(() => {
@@ -638,21 +696,27 @@ export default function Sorte({ openDetails, openPlayer }) {
     }
   };
 
-  const handleActorSearch = async (e) => {
+  const handleActorSearch = (e) => {
     const query = e.target.value;
     setActorSearchQuery(query);
-    if (query.length < 2) {
+    if (actorSearchTimerRef.current) clearTimeout(actorSearchTimerRef.current);
+    if (query.trim().length < 2) {
+      actorSearchReqRef.current += 1;
       setActorSearchResults([]);
       return;
     }
-    try {
-      const data = await fetchTMDB(`/search/person?query=${encodeURIComponent(query)}`);
-      if (data?.results) {
-        setActorSearchResults(data.results.filter((p) => p.profile_path));
+    const reqId = ++actorSearchReqRef.current;
+    actorSearchTimerRef.current = setTimeout(async () => {
+      try {
+        const data = await fetchTMDB(`/search/person?query=${encodeURIComponent(query.trim())}`);
+        if (reqId !== actorSearchReqRef.current) return;
+        if (data?.results) {
+          setActorSearchResults(data.results.filter((p) => p.profile_path));
+        }
+      } catch (err) {
+        console.error(err);
       }
-    } catch (err) {
-      console.error(err);
-    }
+    }, 300);
   };
 
   const handleSelectActor = async (actor) => {
@@ -679,9 +743,10 @@ export default function Sorte({ openDetails, openPlayer }) {
   // =========================================================================
   // 5. INDICAÇÕES DO AMOR (2x2 PAGINATED + HORIZONTAL COMPOSER — ZERO SCROLL)
   // =========================================================================
-  const [loveTab, setLoveTab] = useState('received'); // 'received' | 'send'
+  const [loveTab, setLoveTab] = useState('received'); // 'received' | 'sent' | 'send'
   const [lovePage, setLovePage] = useState(0);
   const [loveRecommendations, setLoveRecommendations] = useState([]);
+  const [sentLoveRecommendations, setSentLoveRecommendations] = useState([]);
   const [loveSearchQuery, setLoveSearchQuery] = useState('');
   const [loveSearchResults, setLoveSearchResults] = useState([]);
   const [selectedLoveItem, setSelectedLoveItem] = useState(null);
@@ -689,20 +754,26 @@ export default function Sorte({ openDetails, openPlayer }) {
   const [senderName, setSenderName] = useState('');
   const [targetProfileName, setTargetProfileName] = useState('');
   const [otherProfiles, setOtherProfiles] = useState([]);
+  const loveSearchTimerRef = useRef(null);
+  const loveSearchReqRef = useRef(0);
 
   const loadLoveState = () => {
     const allRecs = Storage.getLoveRecommendations() || [];
     const activeProf = Storage.getActiveProfile();
+    const myName = (activeProf?.name || '').trim().toLowerCase();
 
     const filteredForMe = allRecs.filter((rec) => {
       if (!activeProf) return true;
-      return (
-        !rec.targetProfileName ||
-        rec.targetProfileName === activeProf.name ||
-        rec.targetProfileName === 'Todos'
-      );
+      const target = (rec.targetProfileName || 'Todos').trim().toLowerCase();
+      return !rec.targetProfileName || target === myName || target === 'todos';
     });
     setLoveRecommendations(filteredForMe);
+
+    const sentByMe = allRecs.filter((rec) => {
+      if (!activeProf) return true;
+      return (rec.senderName || '').trim().toLowerCase() === myName;
+    });
+    setSentLoveRecommendations(sentByMe);
 
     const allProfiles = Storage.getProfiles();
     const filteredOther = allProfiles.filter((p) => !activeProf || p.id !== activeProf.id);
@@ -713,30 +784,58 @@ export default function Sorte({ openDetails, openPlayer }) {
   };
 
   useEffect(() => {
-    if (activeFeature === 'love') {
-      loadLoveState();
-    }
+    if (activeFeature !== 'love') return;
+    loadLoveState();
+    const handleSync = (e) => {
+      const k = e?.detail?.key || '';
+      if (!k || k === 'fudidoFlixLoveRecommendations' || k === 'fudidoFlixProfiles') {
+        loadLoveState();
+      }
+    };
+    window.addEventListener('fudidoFlixStorageUpdated', handleSync);
+    window.addEventListener('storage', handleSync);
+    return () => {
+      window.removeEventListener('fudidoFlixStorageUpdated', handleSync);
+      window.removeEventListener('storage', handleSync);
+    };
   }, [activeFeature]);
 
-  const handleLoveSearch = async (e) => {
+  useEffect(() => {
+    return () => {
+      if (slotSpinTimerRef.current) clearTimeout(slotSpinTimerRef.current);
+      if (leverTimerRef.current) clearTimeout(leverTimerRef.current);
+      if (rouletteSpinTimerRef.current) clearTimeout(rouletteSpinTimerRef.current);
+      if (rouletteSearchTimerRef.current) clearTimeout(rouletteSearchTimerRef.current);
+      if (actorSearchTimerRef.current) clearTimeout(actorSearchTimerRef.current);
+      if (loveSearchTimerRef.current) clearTimeout(loveSearchTimerRef.current);
+    };
+  }, []);
+
+  const handleLoveSearch = (e) => {
     const query = e.target.value;
     setLoveSearchQuery(query);
-    if (query.length < 2) {
+    if (loveSearchTimerRef.current) clearTimeout(loveSearchTimerRef.current);
+    if (query.trim().length < 2) {
+      loveSearchReqRef.current += 1;
       setLoveSearchResults([]);
       return;
     }
-    try {
-      const data = await fetchTMDB(`/search/multi?query=${encodeURIComponent(query)}`);
-      if (data?.results) {
-        setLoveSearchResults(
-          data.results
-            .filter((i) => (i.media_type === 'movie' || i.media_type === 'tv') && i.poster_path)
-            .slice(0, 5)
-        );
+    const reqId = ++loveSearchReqRef.current;
+    loveSearchTimerRef.current = setTimeout(async () => {
+      try {
+        const data = await fetchTMDB(`/search/multi?query=${encodeURIComponent(query.trim())}`);
+        if (reqId !== loveSearchReqRef.current) return;
+        if (data?.results) {
+          setLoveSearchResults(
+            data.results
+              .filter((i) => (i.media_type === 'movie' || i.media_type === 'tv') && i.poster_path)
+              .slice(0, 5)
+          );
+        }
+      } catch (err) {
+        console.error(err);
       }
-    } catch (err) {
-      console.error(err);
-    }
+    }, 300);
   };
 
   const handleSendLoveRecommendation = () => {
@@ -754,7 +853,10 @@ export default function Sorte({ openDetails, openPlayer }) {
     setLoveNote('');
     setLoveSearchQuery('');
     setLoveSearchResults([]);
-    setLoveTab('received');
+    const sentToSelfOrAll =
+      destName.trim().toLowerCase() === 'todos' ||
+      destName.trim().toLowerCase() === (activeProfile?.name || '').trim().toLowerCase();
+    setLoveTab(sentToSelfOrAll ? 'received' : 'sent');
     setLovePage(0);
     setShowConfetti(true);
     showToast(`Indicação enviada para ${destName}!`, 'success');
@@ -769,7 +871,25 @@ export default function Sorte({ openDetails, openPlayer }) {
   // =========================================================================
   // HELPERS & NAVIGATION
   // =========================================================================
+  const cancelActiveTimers = () => {
+    if (slotSpinTimerRef.current) {
+      clearTimeout(slotSpinTimerRef.current);
+      slotSpinTimerRef.current = null;
+    }
+    if (leverTimerRef.current) {
+      clearTimeout(leverTimerRef.current);
+      leverTimerRef.current = null;
+    }
+    if (rouletteSpinTimerRef.current) {
+      clearTimeout(rouletteSpinTimerRef.current);
+      rouletteSpinTimerRef.current = null;
+    }
+    setIsSlotSpinning(false);
+    setIsRouletteSpinning(false);
+  };
+
   const enterFeature = (featureId) => {
+    cancelActiveTimers();
     setActiveFeature(featureId);
     setShowConfetti(false);
     if (featureId === 'surprise') {
@@ -789,6 +909,7 @@ export default function Sorte({ openDetails, openPlayer }) {
   };
 
   const resetToHub = () => {
+    cancelActiveTimers();
     setActiveFeature('');
     setSlotWinner(null);
     setRouletteWinner(null);
@@ -922,7 +1043,8 @@ export default function Sorte({ openDetails, openPlayer }) {
 
   // Love pagination calculations (max 4 per screen for zero scroll)
   const LOVE_PER_PAGE = 4;
-  const totalLovePages = Math.max(1, Math.ceil(loveRecommendations.length / LOVE_PER_PAGE));
+  const activeLoveList = loveTab === 'sent' ? sentLoveRecommendations : loveRecommendations;
+  const totalLovePages = Math.max(1, Math.ceil(activeLoveList.length / LOVE_PER_PAGE));
 
   useEffect(() => {
     const maxPage = Math.max(0, totalLovePages - 1);
@@ -931,13 +1053,13 @@ export default function Sorte({ openDetails, openPlayer }) {
     }
   }, [totalLovePages, lovePage]);
 
-  const pagedLoveRecs = loveRecommendations.slice(
+  const pagedLoveRecs = activeLoveList.slice(
     lovePage * LOVE_PER_PAGE,
     (lovePage + 1) * LOVE_PER_PAGE
   );
 
   return (
-    <div className="min-h-screen md:h-screen md:overflow-hidden pt-[68px] px-4 md:px-14 pb-4 flex flex-col bg-[#141414] relative route-transition select-none">
+    <div className="min-h-screen xl:h-screen xl:overflow-hidden pt-[68px] px-4 md:px-14 pb-6 flex flex-col bg-[#141414] relative route-transition select-none">
       {showConfetti && <ConfettiExplosion />}
 
       {/* Ambient Cinema Backdrop behind the Stage */}
@@ -1012,6 +1134,7 @@ export default function Sorte({ openDetails, openPlayer }) {
               <button
                 type="button"
                 onClick={() => {
+                  setSurpriseFilter('all');
                   setActiveFeature('surprise');
                   spinSlotMachine('all');
                 }}
@@ -1150,8 +1273,8 @@ export default function Sorte({ openDetails, openPlayer }) {
 
           {/* Love inline tabs & pagination */}
           {activeFeature === 'love' && (
-            <div className="flex items-center gap-2">
-              {loveTab === 'received' && totalLovePages > 1 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {(loveTab === 'received' || loveTab === 'sent') && totalLovePages > 1 && (
                 <div className="flex items-center gap-1 bg-[#1b1b20] border border-white/10 rounded-[4px] px-2 py-1">
                   <button
                     type="button"
@@ -1177,7 +1300,10 @@ export default function Sorte({ openDetails, openPlayer }) {
               <div className="flex items-center gap-1 bg-[#1b1b20] p-1 rounded-[4px] border border-white/10">
                 <button
                   type="button"
-                  onClick={() => setLoveTab('received')}
+                  onClick={() => {
+                    setLoveTab('received');
+                    setLovePage(0);
+                  }}
                   className={`py-1 px-3 rounded-[3px] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
                     loveTab === 'received'
                       ? 'bg-white text-black font-bold'
@@ -1186,6 +1312,20 @@ export default function Sorte({ openDetails, openPlayer }) {
                 >
                   <Heart className="w-3.5 h-3.5" />
                   <span>Recebidas ({loveRecommendations.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoveTab('sent');
+                    setLovePage(0);
+                  }}
+                  className={`py-1 px-3 rounded-[3px] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    loveTab === 'sent'
+                      ? 'bg-white text-black font-bold'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <span>Enviadas ({sentLoveRecommendations.length})</span>
                 </button>
                 <button
                   type="button"
@@ -1500,7 +1640,7 @@ export default function Sorte({ openDetails, openPlayer }) {
           ACTIVE SUB-VIEWS (EVERY SINGLE MODE ZERO-SCROLL ON DESKTOP)
          ========================================================================= */}
       {activeFeature && (
-        <div className="relative z-10 flex-1 min-h-0 flex flex-col justify-center overflow-hidden">
+        <div className="relative z-10 flex-1 min-h-0 flex flex-col justify-center overflow-x-hidden overflow-y-auto py-2">
           {/* 1. SURPREENDA-ME */}
           {activeFeature === 'surprise' && (
             <div className="w-full h-full flex flex-col items-center justify-center">
@@ -1897,27 +2037,25 @@ export default function Sorte({ openDetails, openPlayer }) {
                                   alt={contender.title || contender.name}
                                   className="h-[200px] sm:h-[235px] xl:h-[280px] aspect-[2/3] object-cover rounded-md shadow-2xl border border-white/20 group-hover:scale-[1.03] transition-transform"
                                 />
-                                <div className="absolute top-2 right-2 bg-black/80 px-2 py-0.5 rounded-[3px] text-amber-400 text-xs font-bold flex items-center gap-1">
-                                  <Star className="w-3 h-3 fill-amber-400 stroke-amber-400" />
-                                  <span>
-                                    {contender.vote_average
-                                      ? Number(contender.vote_average).toFixed(1)
-                                      : '7.8'}
-                                  </span>
-                                </div>
+                                {contender.vote_average > 0 && (
+                                  <div className="absolute top-2 right-2 bg-black/80 px-2 py-0.5 rounded-[3px] text-amber-400 text-xs font-bold flex items-center gap-1">
+                                    <Star className="w-3 h-3 fill-amber-400 stroke-amber-400" />
+                                    <span>{Number(contender.vote_average).toFixed(1)}</span>
+                                  </div>
+                                )}
                               </div>
 
                               <div className="w-full">
                                 <h4 className="text-base sm:text-lg font-bold text-white line-clamp-1">
                                   {contender.title || contender.name}
                                 </h4>
-                                <p className="text-xs text-zinc-400">
-                                  {(
-                                    contender.release_date ||
-                                    contender.first_air_date ||
-                                    '2025'
-                                  ).substring(0, 4)}
-                                </p>
+                                {(contender.release_date || contender.first_air_date) && (
+                                  <p className="text-xs text-zinc-400">
+                                    {(
+                                      contender.release_date || contender.first_air_date
+                                    ).substring(0, 4)}
+                                  </p>
+                                )}
                               </div>
 
                               <button
@@ -2101,17 +2239,21 @@ export default function Sorte({ openDetails, openPlayer }) {
           {/* 5. INDICAÇÕES DO AMOR (2x2 PAGINATED + 2-COL HORIZONTAL COMPOSER) */}
           {activeFeature === 'love' && (
             <div className="w-full h-full flex flex-col items-center justify-center max-w-5xl mx-auto">
-              {loveTab === 'received' ? (
-                loveRecommendations.length === 0 ? (
+              {loveTab === 'received' || loveTab === 'sent' ? (
+                activeLoveList.length === 0 ? (
                   <div className="text-center py-10 px-8 bg-gradient-to-br from-rose-950/30 via-[#18181c] to-[#141416] border border-rose-500/20 rounded-2xl max-w-md mx-auto">
                     <div className="w-12 h-12 bg-rose-500/15 border border-rose-500/30 rounded-full flex items-center justify-center mx-auto mb-3 text-rose-400">
                       <Heart className="w-5 h-5" />
                     </div>
                     <h3 className="text-lg font-bold text-white mb-1">
-                      Nenhuma indicação recebida neste perfil
+                      {loveTab === 'sent'
+                        ? 'Nenhuma indicação enviada por este perfil'
+                        : 'Nenhuma indicação recebida neste perfil'}
                     </h3>
                     <p className="text-zinc-400 text-xs mb-5 leading-relaxed">
-                      Quando alguém recomendar um título para você, ele aparecerá aqui com o recado especial.
+                      {loveTab === 'sent'
+                        ? 'Envie um filme ou série com recado especial para aparecer aqui.'
+                        : 'Quando alguém recomendar um título para você, ele aparecerá aqui com o recado especial.'}
                     </p>
                     <button
                       type="button"
@@ -2148,7 +2290,9 @@ export default function Sorte({ openDetails, openPlayer }) {
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-[11px] font-semibold text-rose-200 flex items-center gap-1 bg-rose-500/15 border border-rose-500/30 px-2.5 py-0.5 rounded-full truncate">
                                   <Heart className="w-3 h-3 fill-rose-400 text-rose-400 shrink-0" />
-                                  De: {rec.senderName || 'Meu amor'}
+                                  {loveTab === 'sent'
+                                    ? `Para: ${rec.targetProfileName || 'Todos'}`
+                                    : `De: ${rec.senderName || 'Meu amor'}`}
                                 </span>
                                 <button
                                   type="button"
@@ -2240,7 +2384,7 @@ export default function Sorte({ openDetails, openPlayer }) {
                                   {res.title || res.name}
                                 </p>
                                 <p className="text-[10px] text-zinc-400">
-                                  {(res.release_date || res.first_air_date || '2025').substring(0, 4)}
+                                  {(res.release_date || res.first_air_date || '').substring(0, 4)}
                                 </p>
                               </div>
                               <span className="text-[11px] font-bold text-[#E50914]">Escolher</span>

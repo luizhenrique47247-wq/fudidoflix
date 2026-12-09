@@ -16,6 +16,8 @@ import * as Storage from '../services/storageService';
 import AgeRatingBadge from './AgeRatingBadge';
 import { showToast } from './ToastContainer';
 
+const heroMetaCache = new Map();
+
 export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
   const heroList = useMemo(() => {
     if (Array.isArray(items) && items.length > 0) return items.slice(0, 5);
@@ -31,9 +33,15 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
   const [ageRating, setAgeRating] = useState('L');
   const [isHovered, setIsHovered] = useState(false);
   const [isInList, setIsInList] = useState(false);
+  const [isHeroVisible, setIsHeroVisible] = useState(true);
+  const [isDocHidden, setIsDocHidden] = useState(() =>
+    typeof document !== 'undefined' ? document.hidden : false
+  );
 
+  const heroSectionRef = useRef(null);
   const iframeRef = useRef(null);
   const trailerDelayRef = useRef(null);
+  const touchStartXRef = useRef(null);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -56,17 +64,49 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
     return () => window.removeEventListener('fudidoFlixStorageUpdated', handleStorageUpdate);
   }, [activeItem, itemType]);
 
+  useEffect(() => {
+    const onVisibility = () => setIsDocHidden(document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  useEffect(() => {
+    const el = heroSectionRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) setIsHeroVisible(entry.isIntersecting);
+      },
+      { threshold: 0.15 }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [activeItem?.id]);
+
   // Fetch logo, YouTube trailer key, and BR maturity rating for the active item
   useEffect(() => {
     if (!activeItem) return;
     let cancelled = false;
 
-    setLogoUrl(null);
-    setTrailerKey(null);
     setShowTrailerVideo(false);
     setIsMuted(true);
-    setAgeRating('L');
     if (trailerDelayRef.current) clearTimeout(trailerDelayRef.current);
+
+    const cacheKey = `${itemType}-${activeItem.id}`;
+    const cached = heroMetaCache.get(cacheKey);
+    if (cached) {
+      setLogoUrl(cached.logoUrl);
+      setTrailerKey(cached.trailerKey);
+      setAgeRating(cached.ageRating);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setLogoUrl(null);
+    setTrailerKey(null);
+    setAgeRating('L');
 
     const certEndpoint =
       itemType === 'movie'
@@ -82,16 +122,19 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
         if (cancelled) return;
 
         // 1. Logo
+        let nextLogoUrl = null;
         if (imagesData?.logos?.length > 0) {
           const ptLogo = imagesData.logos.find((l) => l.iso_639_1 === 'pt');
           const enLogo = imagesData.logos.find((l) => l.iso_639_1 === 'en');
           const chosenLogo = ptLogo || enLogo || imagesData.logos[0];
           if (chosenLogo) {
-            setLogoUrl(`${IMG_BASE_URL}${chosenLogo.file_path}`);
+            nextLogoUrl = `${IMG_BASE_URL}${chosenLogo.file_path}`;
           }
         }
+        setLogoUrl(nextLogoUrl);
 
         // 2. YouTube trailer key
+        let nextTrailerKey = null;
         if (videosData?.results?.length > 0) {
           const yt = videosData.results.filter((v) => v.site === 'YouTube');
           const chosenVideo =
@@ -100,9 +143,10 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
             yt.find((v) => v.type === 'Trailer') ||
             yt.find((v) => v.type === 'Teaser');
           if (chosenVideo?.key) {
-            setTrailerKey(chosenVideo.key);
+            nextTrailerKey = chosenVideo.key;
           }
         }
+        setTrailerKey(nextTrailerKey);
 
         // 3. Brazilian ClassInd rating
         let rating = 'L';
@@ -116,7 +160,14 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
             }
           }
         }
-        setAgeRating(rating === '' ? 'L' : rating);
+        const finalRating = rating === '' ? 'L' : rating;
+        setAgeRating(finalRating);
+
+        heroMetaCache.set(cacheKey, {
+          logoUrl: nextLogoUrl,
+          trailerKey: nextTrailerKey,
+          ageRating: finalRating
+        });
       })
       .catch((e) => console.error('Erro ao carregar metadados do Hero:', e));
 
@@ -126,10 +177,10 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
     };
   }, [activeItem?.id, itemType]);
 
-  // Delayed auto-start of muted trailer on desktop when enabled (paused when modal opens)
+  // Delayed auto-start of muted trailer on desktop when enabled (paused when modal opens, scrolled out, or tab hidden)
   useEffect(() => {
     if (trailerDelayRef.current) clearTimeout(trailerDelayRef.current);
-    if (paused || !trailerKey || !trailerEnabled) {
+    if (paused || !isHeroVisible || isDocHidden || !trailerKey || !trailerEnabled) {
       setShowTrailerVideo(false);
       return;
     }
@@ -138,7 +189,7 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
     if (!isDesktop) return;
 
     trailerDelayRef.current = setTimeout(() => {
-      if (!document.hidden && !paused) {
+      if (!document.hidden && !paused && isHeroVisible) {
         setShowTrailerVideo(true);
       }
     }, 2400);
@@ -146,18 +197,20 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
     return () => {
       if (trailerDelayRef.current) clearTimeout(trailerDelayRef.current);
     };
-  }, [trailerKey, trailerEnabled, paused]);
+  }, [trailerKey, trailerEnabled, paused, isHeroVisible, isDocHidden]);
 
   // Auto-rotate hero slides when trailer video isn't actively playing and no modal is open
   useEffect(() => {
-    if (paused || heroList.length <= 1 || isHovered || showTrailerVideo) return;
+    if (paused || !isHeroVisible || isDocHidden || heroList.length <= 1 || isHovered || showTrailerVideo) {
+      return;
+    }
 
     const timer = setInterval(() => {
       setActiveIndex((prev) => (prev + 1) % heroList.length);
     }, 12000);
 
     return () => clearInterval(timer);
-  }, [paused, heroList.length, isHovered, showTrailerVideo]);
+  }, [paused, isHeroVisible, isDocHidden, heroList.length, isHovered, showTrailerVideo]);
 
   const handleToggleMute = () => {
     const nextMuted = !isMuted;
@@ -235,14 +288,39 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
     : '';
   const releaseYear = (activeItem.release_date || activeItem.first_air_date || '').substring(0, 4);
   const voteScore = activeItem.vote_average ? activeItem.vote_average.toFixed(1) : null;
-  const matchPercent = Math.round((activeItem.vote_average || 8.2) * 10);
+  const matchPercent =
+    activeItem.vote_average && Number(activeItem.vote_average) > 0
+      ? Math.round(Number(activeItem.vote_average) * 10)
+      : null;
+
+  const handleTouchStart = (e) => {
+    touchStartXRef.current = e.touches?.[0]?.clientX ?? null;
+  };
+
+  const handleTouchEnd = (e) => {
+    if (touchStartXRef.current === null || heroList.length <= 1) return;
+    const endX = e.changedTouches?.[0]?.clientX;
+    if (typeof endX !== 'number') return;
+    const diff = endX - touchStartXRef.current;
+    touchStartXRef.current = null;
+    if (Math.abs(diff) > 48) {
+      if (diff < 0) {
+        setActiveIndex((prev) => (prev + 1) % heroList.length);
+      } else {
+        setActiveIndex((prev) => (prev - 1 + heroList.length) % heroList.length);
+      }
+    }
+  };
 
   return (
     <section
       id="hero"
+      ref={heroSectionRef}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
-      className="relative h-[86vh] md:h-[94vh] min-h-[540px] w-full overflow-hidden flex items-end pb-28 md:pb-40 bg-[#141414] group/hero"
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEnd}
+      className="relative h-[86vh] md:h-[94vh] min-h-[540px] w-full overflow-hidden flex items-end pb-32 md:pb-40 bg-[#141414] group/hero"
     >
       {/* Background High-Res Image */}
       {backdropUrl && (
@@ -262,10 +340,12 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
           <iframe
             ref={iframeRef}
             key={`trailer-${trailerKey}`}
-            src={`https://www.youtube-nocookie.com/embed/${trailerKey}?autoplay=1&mute=1&controls=0&rel=0&modestbranding=1&iv_load_policy=3&loop=1&playlist=${trailerKey}&playsinline=1&enablejsapi=1`}
+            src={`https://www.youtube-nocookie.com/embed/${trailerKey}?autoplay=1&mute=1&controls=0&rel=0&modestbranding=1&iv_load_policy=3&loop=1&playlist=${trailerKey}&playsinline=1&enablejsapi=1&origin=${encodeURIComponent(
+              window.location.origin
+            )}`}
             title="Trailer em destaque"
             allow="autoplay; encrypted-media"
-            className="w-full h-full scale-[1.35] object-cover pointer-events-none"
+            className="w-full h-full scale-[1.35] pointer-events-none"
           />
         </div>
       )}
@@ -324,7 +404,9 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
 
         {/* Quick Metadata Line */}
         <div className="flex flex-wrap items-center gap-2.5 text-xs sm:text-sm font-semibold mb-3 select-none">
-          <span className="text-[#46d369] font-bold">{matchPercent}% relevante</span>
+          {matchPercent !== null && (
+            <span className="text-[#46d369] font-bold">{matchPercent}% relevante</span>
+          )}
           {releaseYear && <span className="text-zinc-300">{releaseYear}</span>}
           {voteScore && (
             <span className="inline-flex items-center gap-1 text-amber-400 font-bold">
@@ -379,7 +461,7 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
       </div>
 
       {/* Bottom-Right Netflix Audio / Trailer Toggle / Maturity Strip & Slide Indicators */}
-      <div className="absolute right-0 bottom-28 md:bottom-40 z-20 flex flex-col items-end gap-4">
+      <div className="absolute right-0 bottom-14 md:bottom-40 z-20 flex flex-col items-end gap-3 md:gap-4">
         <div className="flex items-center gap-3">
           {trailerKey && (
             <>
@@ -418,17 +500,21 @@ export default function Hero({ item, items, onPlay, onInfo, paused = false }) {
 
         {/* Thin Billboard Slide Indicators */}
         {heroList.length > 1 && (
-          <div className="flex items-center gap-1.5 pr-5 sm:pr-14">
+          <div className="flex items-center gap-1 pr-5 sm:pr-14">
             {heroList.map((entry, idx) => (
               <button
                 key={entry.id || idx}
                 type="button"
                 onClick={() => setActiveIndex(idx)}
-                className={`h-[3px] transition-all duration-300 cursor-pointer rounded-full ${
-                  idx === activeIndex ? 'w-6 bg-white' : 'w-3 bg-white/35 hover:bg-white/60'
-                }`}
+                className="py-2.5 px-0.5 cursor-pointer flex items-center"
                 aria-label={`Destaque ${idx + 1}`}
-              />
+              >
+                <span
+                  className={`block h-[3px] transition-all duration-300 rounded-full ${
+                    idx === activeIndex ? 'w-6 bg-white' : 'w-3 bg-white/35 hover:bg-white/60'
+                  }`}
+                />
+              </button>
             ))}
           </div>
         )}

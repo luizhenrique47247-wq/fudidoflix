@@ -1,7 +1,8 @@
-FudidoFlix Plus — Extensão v1.2.0 (Uso Pessoal)
+FudidoFlix Plus — Extensão v1.3.1 (Uso Pessoal)
 =================================================
 
 Recursos incluídos:
+- Ativação discreta: o ícone da extensão só acende nas abas do FudidoFlix/Cine Amor e o hook de players só é injetado sob demanda quando o player está aberto.
 - Assistir Juntos (Watch Party): sincroniza Play, Pause e tempo nos embeds.
 - Continuar Assistindo + Auto-Next: salva minuto real e avança séries automaticamente.
 - Bloqueador Cirúrgico de Pop-ups: fecha janelas/popunders abertas pelos players.

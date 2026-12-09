@@ -21,26 +21,22 @@ body::-webkit-scrollbar {
 }
 
 .no-scrollbar,
-.scrollbar-none {
+.scrollbar-none,
+.carousel-container {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
 
 .no-scrollbar::-webkit-scrollbar,
-.scrollbar-none::-webkit-scrollbar {
+.scrollbar-none::-webkit-scrollbar,
+.carousel-container::-webkit-scrollbar {
   display: none;
 }
 
 /* Carousel container scrolling */
 .carousel-container {
   overflow-x: auto;
-  -ms-overflow-style: none;
-  scrollbar-width: none;
   scroll-behavior: smooth;
-}
-
-.carousel-container::-webkit-scrollbar {
-  display: none;
 }
 
 /* Modal & Episode panel backdrop/drawer styles */
@@ -243,4 +239,28 @@ body::-webkit-scrollbar {
 
 .animate-fade-out-blur {
   animation: fade-out-blur 0.4s ease-in forwards;
+}
+
+@keyframes slideUpFade {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-slide-up {
+  animation: slideUpFade 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

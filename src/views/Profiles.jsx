@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Plus, Pencil, Trash2, X, Loader2 } from 'lucide-react';
 import * as Storage from '../services/storageService';
 
@@ -24,10 +24,12 @@ export default function Profiles({ onSelectProfile }) {
   const [newProfileName, setNewProfileName] = useState('');
   const [selectedAvatar, setSelectedAvatar] = useState(AVATAR_OPTIONS[0].url);
   const [editingProfile, setEditingProfile] = useState(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   // Zoom Selection State
   const [selectedProfileId, setSelectedProfileId] = useState(null);
   const [isZooming, setIsZooming] = useState(false);
+  const zoomTimerRef = useRef(null);
 
   useEffect(() => {
     const current = Storage.getProfiles();
@@ -53,14 +55,29 @@ export default function Profiles({ onSelectProfile }) {
       window.removeEventListener('fudidoFlixStorageUpdated', handleUpdate);
       window.removeEventListener('storage', handleUpdate);
       clearTimeout(timer);
+      if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current);
     };
   }, []);
 
+  useEffect(() => {
+    if (!showAddModal) return;
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') {
+        setConfirmDelete(false);
+        setShowAddModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [showAddModal]);
+
   const handleSelect = (profile) => {
+    if (isZooming) return;
     if (isEditing) {
       setEditingProfile(profile);
       setNewProfileName(profile.name);
       setSelectedAvatar(profile.avatar);
+      setConfirmDelete(false);
       setShowAddModal(true);
       return;
     }
@@ -68,7 +85,8 @@ export default function Profiles({ onSelectProfile }) {
     setSelectedProfileId(profile.id);
     setIsZooming(true);
 
-    setTimeout(() => {
+    zoomTimerRef.current = setTimeout(() => {
+      zoomTimerRef.current = null;
       onSelectProfile(profile);
     }, 600);
   };
@@ -89,28 +107,35 @@ export default function Profiles({ onSelectProfile }) {
     setNewProfileName('');
     setSelectedAvatar(AVATAR_OPTIONS[0].url);
     setEditingProfile(null);
+    setConfirmDelete(false);
     setShowAddModal(false);
   };
 
   const handleDeleteProfile = (id) => {
     Storage.deleteProfile(id);
-    setProfiles(Storage.getProfiles());
+    const remaining = Storage.getProfiles();
+    setProfiles(remaining);
+    if (remaining.length === 0) {
+      setIsEditing(false);
+    }
     setNewProfileName('');
     setSelectedAvatar(AVATAR_OPTIONS[0].url);
     setEditingProfile(null);
+    setConfirmDelete(false);
     setShowAddModal(false);
   };
 
   const openCreateModal = () => {
     setEditingProfile(null);
     setNewProfileName('');
+    setConfirmDelete(false);
     const randomAvatar = AVATAR_OPTIONS[Math.floor(Math.random() * AVATAR_OPTIONS.length)].url;
     setSelectedAvatar(randomAvatar);
     setShowAddModal(true);
   };
 
   return (
-    <div className="min-h-screen bg-[#141414] flex flex-col justify-center items-center text-white px-4 select-none relative overflow-hidden font-sans">
+    <div className="min-h-screen bg-[#141414] flex flex-col justify-center items-center text-white px-4 py-20 select-none relative overflow-x-hidden overflow-y-auto font-sans">
       {/* Subtle Top-to-Bottom Netflix Ambient Vignette */}
       <div
         className="fixed inset-0 pointer-events-none"
@@ -189,6 +214,7 @@ export default function Profiles({ onSelectProfile }) {
                         setEditingProfile(profile);
                         setNewProfileName(profile.name);
                         setSelectedAvatar(profile.avatar);
+                        setConfirmDelete(false);
                         setShowAddModal(true);
                       }}
                       className="absolute top-2 right-2 p-1.5 bg-black/75 hover:bg-white hover:text-black border border-white/25 rounded-md text-zinc-300 shadow-lg transition-all duration-150 opacity-0 group-hover:opacity-100 z-30 cursor-pointer"
@@ -250,10 +276,22 @@ export default function Profiles({ onSelectProfile }) {
 
       {/* Add / Edit Profile Modal */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="bg-[#181818] border border-white/15 rounded-xl max-w-md w-full p-6 md:p-8 relative shadow-[0_25px_70px_rgba(0,0,0,0.9)] animate-scale-up">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in"
+          onClick={() => {
+            setConfirmDelete(false);
+            setShowAddModal(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[#181818] border border-white/15 rounded-xl max-w-md w-full p-6 md:p-8 relative shadow-[0_25px_70px_rgba(0,0,0,0.9)] animate-scale-up"
+          >
             <button
-              onClick={() => setShowAddModal(false)}
+              onClick={() => {
+                setConfirmDelete(false);
+                setShowAddModal(false);
+              }}
               className="absolute top-4 right-4 text-zinc-400 hover:text-white p-1.5 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
               aria-label="Fechar"
             >
@@ -319,13 +357,23 @@ export default function Profiles({ onSelectProfile }) {
             {/* Actions */}
             <div className="flex items-center justify-between gap-3 pt-4 border-t border-white/10">
               {editingProfile ? (
-                <button
-                  type="button"
-                  onClick={() => handleDeleteProfile(editingProfile.id)}
-                  className="px-3.5 py-2 bg-transparent hover:bg-red-950/50 text-zinc-400 hover:text-red-400 border border-white/10 hover:border-red-500/40 rounded-[4px] text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" /> Excluir perfil
-                </button>
+                confirmDelete ? (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteProfile(editingProfile.id)}
+                    className="px-3.5 py-2 bg-[#E50914] hover:bg-[#c11119] text-white border border-[#E50914] rounded-[4px] text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" /> Confirmar exclusão?
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="px-3.5 py-2 bg-transparent hover:bg-red-950/50 text-zinc-400 hover:text-red-400 border border-white/10 hover:border-red-500/40 rounded-[4px] text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" /> Excluir perfil
+                  </button>
+                )
               ) : (
                 <div />
               )}
@@ -333,7 +381,10 @@ export default function Profiles({ onSelectProfile }) {
               <div className="flex gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
+                  onClick={() => {
+                    setConfirmDelete(false);
+                    setShowAddModal(false);
+                  }}
                   className="px-4 py-2 bg-transparent hover:bg-white/10 text-zinc-300 hover:text-white border border-white/20 rounded-[4px] text-xs font-semibold transition-colors cursor-pointer"
                 >
                   Cancelar

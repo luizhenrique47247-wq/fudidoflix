@@ -20,6 +20,9 @@ function renderDuckingButton(enabled) {
 
 function focusOrOpenCineAmor() {
   if (currentStatus?.cineTabId) {
+    if (currentStatus.cineWindowId) {
+      chrome.windows.update(currentStatus.cineWindowId, { focused: true }).catch(() => {});
+    }
     chrome.tabs.update(currentStatus.cineTabId, { active: true });
     window.close();
     return;

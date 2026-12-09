@@ -1,7 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import Navbar from './components/Navbar';
 import DetailsModal from './components/DetailsModal';
-import PlayerModal from './components/PlayerModal';
 import MediaCard from './components/MediaCard';
 import ToastContainer, { showToast } from './components/ToastContainer';
 import Login from './views/Login';
@@ -10,7 +9,6 @@ import Browse from './views/Browse';
 import CategoryPage from './views/CategoryPage';
 import MinhaLista from './views/MinhaLista';
 import Historico from './views/Historico';
-import Sorte from './views/Sorte';
 import Profiles from './views/Profiles';
 import * as Storage from './services/storageService';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
@@ -18,6 +16,10 @@ import { auth } from './services/firebase';
 import { ArrowLeft, Loader2, ArrowUp, Trash2, LogOut, History, Search, Heart, Play, X } from 'lucide-react';
 import { fetchTMDB, IMG_POSTER_URL } from './services/api';
 import { getWatchPartyClientId, subscribeWatchParty } from './services/watchPartyService';
+
+const PlayerModal = lazy(() => import('./components/PlayerModal'));
+const Sorte = lazy(() => import('./views/Sorte'));
+const Calendario = lazy(() => import('./views/Calendario'));
 
 const INTRO_WATCHED_KEY = 'fudidoFlixIntroWatched';
 
@@ -49,17 +51,47 @@ export default function App() {
   // Search, Actor, and Genre filter states
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
+  const [searchPeople, setSearchPeople] = useState([]);
   const [searchFilter, setSearchFilter] = useState('all'); // 'all' | 'movie' | 'tv'
   const [loadingSearch, setLoadingSearch] = useState(false);
 
   const [actorDetails, setActorDetails] = useState(null);
   const [actorCredits, setActorCredits] = useState([]);
+  const [actorBioExpanded, setActorBioExpanded] = useState(false);
   const [loadingActor, setLoadingActor] = useState(false);
   const [genreFilter, setGenreFilter] = useState(null);
+
+  const searchReqRef = useRef(0);
+  const actorReqRef = useRef(0);
 
   // Modal overlays states
   const [detailsMedia, setDetailsMedia] = useState(null);
   const [playerMedia, setPlayerMedia] = useState(null);
+  const uiStateRef = useRef({});
+  uiStateRef.current = { detailsMedia, playerMedia, activeTab };
+
+  useEffect(() => {
+    const handlePopState = () => {
+      const { playerMedia: pm, detailsMedia: dm, activeTab: tab } = uiStateRef.current;
+      if (pm) {
+        setPlayerMedia(null);
+      } else if (dm) {
+        setDetailsMedia(null);
+      } else if (tab !== 'inicio') {
+        setActiveTab(previousTabRef.current && previousTabRef.current !== tab ? previousTabRef.current : 'inicio');
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const pushHistoryMarker = () => {
+    try {
+      window.history.pushState({ ffNav: true }, '', window.location.href);
+    } catch {
+      // Ignore history errors
+    }
+  };
 
   // Watch Party ("Assistir Juntos") global listener
   const [watchPartySession, setWatchPartySession] = useState(null);
@@ -134,7 +166,7 @@ export default function App() {
 
     const runSync = async () => {
       const now = new Date();
-      const todayStr = now.toISOString().split('T')[0];
+      const todayStr = now.toLocaleDateString('en-CA');
 
       // 1. Always reflect Indicações do Amor for the active profile
       syncLoveRecNotifications();
@@ -212,10 +244,16 @@ export default function App() {
           .slice(0, 5);
 
         const fourteenDaysAgo = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
-        for (const series of tvList) {
-          if (cancelled) break;
-          try {
+        const seriesResults = await Promise.allSettled(
+          tvList.map(async (series) => {
             const details = await fetchTMDB(`/tv/${series.id}`);
+            return { series, details };
+          })
+        );
+        if (!cancelled) {
+          seriesResults.forEach((res) => {
+            if (res.status !== 'fulfilled') return;
+            const { series, details } = res.value;
             const ep = details?.last_episode_to_air;
             if (ep?.air_date) {
               const epDate = new Date(ep.air_date);
@@ -234,9 +272,40 @@ export default function App() {
                 });
               }
             }
-          } catch (e) {
-            console.warn(e);
-          }
+          });
+        }
+
+        const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+        const movieList = myList
+          .filter((item) => item.type === 'movie' || item.media_type === 'movie')
+          .slice(0, 5);
+        const movieResults = await Promise.allSettled(
+          movieList.map(async (movie) => {
+            const details = await fetchTMDB(`/movie/${movie.id}`);
+            return { movie, details };
+          })
+        );
+        if (!cancelled) {
+          movieResults.forEach((res) => {
+            if (res.status !== 'fulfilled') return;
+            const { movie, details } = res.value;
+            if (!details?.release_date) return;
+            const relDate = new Date(details.release_date);
+            if (relDate >= sevenDaysAgo && relDate <= now) {
+              const poster = details.poster_path || movie.poster_path || details.backdrop_path;
+              Storage.saveToInbox({
+                uniqueId: `mov_rel_${details.id}_${details.release_date}`,
+                id: details.id,
+                mediaType: 'movie',
+                tag: 'Estreia Disponível',
+                badgeColor: 'bg-emerald-600',
+                title: details.title || movie.title,
+                subtitle: 'Lançamento da sua lista já liberado!',
+                timeAgo: 'Recente',
+                image: poster ? `${IMG_POSTER_URL}${poster}` : ''
+              });
+            }
+          });
         }
 
         Storage.setLastCheck(now.toISOString());
@@ -285,8 +354,10 @@ export default function App() {
   };
 
   const handleSearch = async (query) => {
+    const reqId = ++searchReqRef.current;
     if (activeTab !== 'search') {
       previousTabRef.current = activeTab;
+      pushHistoryMarker();
     }
     setSearchQuery(query);
     setSearchFilter('all');
@@ -294,33 +365,52 @@ export default function App() {
     setLoadingSearch(true);
     try {
       const data = await fetchTMDB(`/search/multi?query=${encodeURIComponent(query)}`);
+      if (reqId !== searchReqRef.current) return;
       if (data?.results) {
         setSearchResults(
           data.results.filter(
             (item) => item.media_type !== 'person' && (item.poster_path || item.backdrop_path)
           )
         );
+        setSearchPeople(
+          data.results
+            .filter((item) => item.media_type === 'person')
+            .slice(0, 8)
+        );
       } else {
         setSearchResults([]);
+        setSearchPeople([]);
       }
     } catch (e) {
+      if (reqId !== searchReqRef.current) return;
       console.error(e);
       setSearchResults([]);
+      setSearchPeople([]);
     } finally {
-      setLoadingSearch(false);
+      if (reqId === searchReqRef.current) {
+        setLoadingSearch(false);
+      }
     }
   };
 
   const handleClearSearch = () => {
+    searchReqRef.current += 1;
     setSearchQuery('');
     setSearchResults([]);
+    setSearchPeople([]);
     if (activeTab === 'search') {
       setActiveTab(previousTabRef.current || 'inicio');
     }
   };
 
   const handleSelectActor = async (actorId, actorName) => {
+    const reqId = ++actorReqRef.current;
+    if (activeTab !== 'actor' && activeTab !== 'search') {
+      previousTabRef.current = activeTab;
+    }
+    pushHistoryMarker();
     setActorDetails({ id: actorId, name: actorName });
+    setActorBioExpanded(false);
     setActiveTab('actor');
     setLoadingActor(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -330,6 +420,7 @@ export default function App() {
         fetchTMDB(`/person/${actorId}/movie_credits`),
         fetchTMDB(`/person/${actorId}/tv_credits`)
       ]);
+      if (reqId !== actorReqRef.current) return;
 
       if (personInfo) {
         setActorDetails({
@@ -355,14 +446,21 @@ export default function App() {
         .sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
       setActorCredits(sorted);
     } catch (e) {
+      if (reqId !== actorReqRef.current) return;
       console.error(e);
       setActorCredits([]);
     } finally {
-      setLoadingActor(false);
+      if (reqId === actorReqRef.current) {
+        setLoadingActor(false);
+      }
     }
   };
 
   const handleSelectGenre = (genreId, genreName, type) => {
+    if (activeTab !== 'genre' && activeTab !== 'search') {
+      previousTabRef.current = activeTab;
+    }
+    pushHistoryMarker();
     setGenreFilter({ id: genreId, name: genreName, type });
     setActiveTab('genre');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -377,6 +475,7 @@ export default function App() {
     resolvedStreamUrl = null,
     extra = {}
   ) => {
+    pushHistoryMarker();
     setPlayerMedia({
       id,
       type,
@@ -459,6 +558,7 @@ export default function App() {
       );
       showToast('Histórico de exibição limpo.', 'info');
     } else if (action === 'logout') {
+      Storage.stopFirestoreSync();
       signOut(auth).catch(console.error);
       sessionStorage.removeItem('fudidoFlixAccess');
       sessionStorage.removeItem(INTRO_WATCHED_KEY);
@@ -483,6 +583,7 @@ export default function App() {
         { initialServer: data?.server || saved?.server || null }
       );
     } else {
+      pushHistoryMarker();
       setDetailsMedia({ id, type: cleanType });
     }
   };
@@ -551,6 +652,13 @@ export default function App() {
     return item.media_type === searchFilter;
   });
 
+  const watchPartyBannerVisible = Boolean(
+    watchPartySession?.active &&
+      watchPartySession.hostId !== myWpClientId &&
+      watchPartySession.sessionId !== dismissedWpSessionId &&
+      !playerMedia
+  );
+
   return (
     <div className="min-h-screen bg-[#141414] text-white flex flex-col font-sans select-none">
       <Navbar
@@ -577,10 +685,13 @@ export default function App() {
         }
         activeProfile={activeProfile}
         onChangeProfile={handleChangeProfile}
-        openDetails={(id, type) => setDetailsMedia({ id, type })}
+        openDetails={(id, type) => {
+          pushHistoryMarker();
+          setDetailsMedia({ id, type });
+        }}
       />
 
-      <main className={activeTab === 'sorte' ? 'flex-1 md:h-screen md:overflow-hidden' : 'flex-1'}>
+      <main className={activeTab === 'sorte' ? 'flex-1 xl:h-screen xl:overflow-hidden' : 'flex-1'}>
         {activeTab === 'inicio' && (
           <Home
             onSelectMedia={handleMediaSelection}
@@ -612,12 +723,43 @@ export default function App() {
         )}
 
         {activeTab === 'sorte' && (
-          <Sorte
-            openDetails={(id, type) => setDetailsMedia({ id, type })}
-            openPlayer={(id, type, data = null) =>
-              handlePlayMedia(id, type, type === 'tv' ? 1 : null, type === 'tv' ? 1 : null, data)
+          <Suspense
+            fallback={
+              <div className="min-h-[70vh] flex items-center justify-center">
+                <Loader2 className="w-8 h-8 animate-spin text-[#E50914]" />
+              </div>
             }
-          />
+          >
+            <Sorte
+              openDetails={(id, type) => {
+                pushHistoryMarker();
+                setDetailsMedia({ id, type });
+              }}
+              openPlayer={(id, type, data = null) =>
+                handleMediaSelection(id, type, 'play', data)
+              }
+            />
+          </Suspense>
+        )}
+
+        {activeTab === 'estreias' && (
+          <Suspense
+            fallback={
+              <div className="min-h-[70vh] flex items-center justify-center">
+                <Loader2 className="w-8 h-8 animate-spin text-[#E50914]" />
+              </div>
+            }
+          >
+            <Calendario
+              openDetails={(id, type) => {
+                pushHistoryMarker();
+                setDetailsMedia({ id, type });
+              }}
+              openPlayer={(id, type, season = null, episode = null, data = null) =>
+                handlePlayMedia(id, type, season, episode, data)
+              }
+            />
+          </Suspense>
         )}
 
         {/* Live Search View */}
@@ -666,28 +808,65 @@ export default function App() {
                   />
                 ))}
               </div>
-            ) : filteredSearchResults.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-24 text-center">
-                <Search className="w-10 h-10 text-zinc-600 mb-3" />
-                <p className="text-zinc-300 font-semibold mb-1">
-                  Nenhum resultado encontrado para "{searchQuery}".
-                </p>
-                <p className="text-zinc-500 text-sm">
-                  Tente outro título, nome de ator ou gênero.
-                </p>
-              </div>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
-                {filteredSearchResults.map((item) => (
-                  <MediaCard
-                    key={`${item.id}-${item.media_type}`}
-                    item={item}
-                    type={item.media_type}
-                    variant="portrait"
-                    onClick={handleMediaSelection}
-                  />
-                ))}
-              </div>
+              <>
+                {searchPeople.length > 0 && (
+                  <div className="mb-8">
+                    <p className="text-xs font-bold uppercase tracking-wider text-zinc-400 mb-3">
+                      Elenco &amp; Direção
+                    </p>
+                    <div className="flex items-center gap-3 overflow-x-auto no-scrollbar pb-2">
+                      {searchPeople.map((person) => (
+                        <button
+                          key={`person-${person.id}`}
+                          type="button"
+                          onClick={() => handleSelectActor(person.id, person.name)}
+                          className="shrink-0 inline-flex items-center gap-2.5 bg-[#1d1d22] hover:bg-[#2a2a32] border border-white/10 rounded-full pr-4 pl-1.5 py-1.5 transition-colors cursor-pointer"
+                        >
+                          {person.profile_path ? (
+                            <img
+                              src={`${IMG_POSTER_URL}${person.profile_path}`}
+                              alt={person.name}
+                              className="w-8 h-8 rounded-full object-cover shrink-0"
+                            />
+                          ) : (
+                            <span className="w-8 h-8 rounded-full bg-zinc-700 text-xs font-bold text-white flex items-center justify-center shrink-0">
+                              {(person.name || '?')[0]}
+                            </span>
+                          )}
+                          <span className="text-xs sm:text-sm font-semibold text-white whitespace-nowrap">
+                            {person.name}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {filteredSearchResults.length === 0 && searchPeople.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-24 text-center">
+                    <Search className="w-10 h-10 text-zinc-600 mb-3" />
+                    <p className="text-zinc-300 font-semibold mb-1">
+                      Nenhum resultado encontrado para "{searchQuery}".
+                    </p>
+                    <p className="text-zinc-500 text-sm">
+                      Tente outro título, nome de ator ou gênero.
+                    </p>
+                  </div>
+                ) : filteredSearchResults.length > 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
+                    {filteredSearchResults.map((item) => (
+                      <MediaCard
+                        key={`${item.id}-${item.media_type}`}
+                        item={item}
+                        type={item.media_type}
+                        variant="portrait"
+                        onClick={handleMediaSelection}
+                      />
+                    ))}
+                  </div>
+                ) : null}
+              </>
             )}
           </div>
         )}
@@ -697,13 +876,13 @@ export default function App() {
           <div className="pt-24 px-4 md:px-14 pb-20 route-transition min-h-[80vh]">
             <button
               type="button"
-              onClick={() => navigateTab('inicio')}
+              onClick={() => navigateTab(previousTabRef.current || 'inicio')}
               className="inline-flex items-center gap-2 text-zinc-400 hover:text-white mb-6 font-semibold text-sm cursor-pointer transition-colors"
             >
-              <ArrowLeft className="w-4 h-4" /> <span>Voltar ao início</span>
+              <ArrowLeft className="w-4 h-4" /> <span>Voltar</span>
             </button>
 
-            <div className="flex items-center gap-4 sm:gap-6 mb-8 pb-6 border-b border-white/10">
+            <div className="flex flex-col sm:flex-row sm:items-start gap-4 sm:gap-6 mb-8 pb-6 border-b border-white/10">
               {actorDetails.profile_path && (
                 <img
                   src={`${IMG_POSTER_URL}${actorDetails.profile_path}`}
@@ -711,7 +890,7 @@ export default function App() {
                   className="w-16 h-16 sm:w-20 sm:h-20 rounded-full object-cover border-2 border-white/20 shrink-0"
                 />
               )}
-              <div>
+              <div className="flex-1 min-w-0">
                 <p className="text-xs text-zinc-400 uppercase tracking-wider font-semibold mb-0.5">
                   {actorDetails.known_for_department || 'Filmografia'}
                 </p>
@@ -722,6 +901,26 @@ export default function App() {
                   <p className="text-xs text-zinc-400 mt-1">
                     {actorCredits.length} {actorCredits.length === 1 ? 'título' : 'títulos'} encontrados
                   </p>
+                )}
+                {actorDetails.biography && (
+                  <div className="mt-3 max-w-3xl">
+                    <p
+                      className={`text-xs sm:text-sm text-zinc-300 leading-relaxed ${
+                        actorBioExpanded ? '' : 'line-clamp-3'
+                      }`}
+                    >
+                      {actorDetails.biography}
+                    </p>
+                    {actorDetails.biography.length > 220 && (
+                      <button
+                        type="button"
+                        onClick={() => setActorBioExpanded((v) => !v)}
+                        className="mt-1 text-xs font-semibold text-zinc-400 hover:text-white cursor-pointer"
+                      >
+                        {actorBioExpanded ? 'Ler menos' : 'Ler biografia completa'}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -755,19 +954,23 @@ export default function App() {
 
         {/* Genre Filter View */}
         {activeTab === 'genre' && genreFilter && (
-          <div className="pt-20 px-4 md:px-14 pb-20 route-transition">
-            <button
-              type="button"
-              onClick={() => navigateTab('inicio')}
-              className="inline-flex items-center gap-2 text-zinc-400 hover:text-white mt-4 mb-2 font-semibold text-sm cursor-pointer transition-colors"
-            >
-              <ArrowLeft className="w-4 h-4" /> <span>Voltar ao início</span>
-            </button>
+          <div className="pt-20 md:pt-24 route-transition">
+            <div className="px-4 md:px-14">
+              <button
+                type="button"
+                onClick={() => navigateTab(previousTabRef.current || 'inicio')}
+                className="inline-flex items-center gap-2 text-zinc-400 hover:text-white font-semibold text-sm cursor-pointer transition-colors"
+              >
+                <ArrowLeft className="w-4 h-4" /> <span>Voltar</span>
+              </button>
+            </div>
             <Browse
               type={genreFilter.type}
               title={`${genreFilter.type === 'movie' ? 'Filmes' : 'Séries'} de ${genreFilter.name}`}
               onSelectMedia={handleMediaSelection}
               initialGenre={genreFilter.id}
+              hideHeaderTitle={false}
+              compactTop={true}
             />
           </div>
         )}
@@ -814,6 +1017,13 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => navigateTab('estreias')}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Estreias
+            </button>
+            <button
+              type="button"
               onClick={() => navigateTab('sorte')}
               className="hover:text-white transition-colors cursor-pointer"
             >
@@ -829,7 +1039,9 @@ export default function App() {
         <button
           type="button"
           onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-          className="fixed bottom-6 right-6 z-40 p-3 bg-[#1f1f24]/90 hover:bg-[#E50914] rounded-full text-white cursor-pointer active:scale-95 transition-all shadow-xl border border-white/15 backdrop-blur-md"
+          className={`fixed right-6 z-40 p-3 bg-[#1f1f24]/90 hover:bg-[#E50914] rounded-full text-white cursor-pointer active:scale-95 transition-all shadow-xl border border-white/15 backdrop-blur-md ${
+            watchPartyBannerVisible ? 'bottom-32' : 'bottom-6'
+          }`}
           aria-label="Voltar ao topo"
         >
           <ArrowUp className="w-5 h-5" />
@@ -852,33 +1064,32 @@ export default function App() {
 
       {/* Player Modal Overlay */}
       {playerMedia && (
-        <PlayerModal
-          id={playerMedia.id}
-          type={playerMedia.type}
-          initialSeason={playerMedia.season}
-          initialEpisode={playerMedia.episode}
-          itemData={playerMedia.itemData}
-          resolvedStreamUrl={playerMedia.resolvedStreamUrl}
-          isTrailer={playerMedia.isTrailer}
-          trailerKey={playerMedia.trailerKey}
-          initialServer={playerMedia.initialServer}
-          initialWatchParty={playerMedia.initialWatchParty}
-          watchPartySession={watchPartySession}
-          activeProfileName={activeProfile?.name || 'Meu amor'}
-          onClose={() => setPlayerMedia(null)}
-          onPlayerClose={() => {
-            window.dispatchEvent(
-              new CustomEvent('fudidoFlixStorageUpdated', { detail: { key: 'WatchedHistory' } })
-            );
-          }}
-        />
+        <Suspense fallback={null}>
+          <PlayerModal
+            id={playerMedia.id}
+            type={playerMedia.type}
+            initialSeason={playerMedia.season}
+            initialEpisode={playerMedia.episode}
+            itemData={playerMedia.itemData}
+            resolvedStreamUrl={playerMedia.resolvedStreamUrl}
+            isTrailer={playerMedia.isTrailer}
+            trailerKey={playerMedia.trailerKey}
+            initialServer={playerMedia.initialServer}
+            initialWatchParty={playerMedia.initialWatchParty}
+            watchPartySession={watchPartySession}
+            activeProfileName={activeProfile?.name || 'Meu amor'}
+            onClose={() => setPlayerMedia(null)}
+            onPlayerClose={() => {
+              window.dispatchEvent(
+                new CustomEvent('fudidoFlixStorageUpdated', { detail: { key: 'WatchedHistory' } })
+              );
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Watch Party Invite Banner ("Assistir Juntos") */}
-      {watchPartySession?.active &&
-        watchPartySession.hostId !== myWpClientId &&
-        watchPartySession.sessionId !== dismissedWpSessionId &&
-        !playerMedia && (
+      {watchPartyBannerVisible && (
           <div className="fixed bottom-5 right-5 z-[110] max-w-sm w-[calc(100vw-2.5rem)] bg-[#18181c]/95 border border-[#E50914]/50 rounded-xl shadow-[0_20px_60px_rgba(0,0,0,0.9)] backdrop-blur-md p-3.5 flex items-center gap-3.5 animate-slide-up">
             {watchPartySession.posterPath ? (
               <img

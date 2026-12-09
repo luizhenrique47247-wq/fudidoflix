@@ -1,6 +1,8 @@
 // Hook executado dentro de iframes enquanto o PlayerModal está aberto, Watch Party ativo ou Audio Ducking ativo
 (() => {
   if (window === window.top) return;
+  if (window.__FF_IFRAME_HOOK_INSTALLED__) return;
+  window.__FF_IFRAME_HOOK_INSTALLED__ = true;
 
   let playerOpen = false;
   let syncActive = false;
@@ -11,6 +13,7 @@
   let pauseTimer = null;
   let seekTimer = null;
   let observer = null;
+  let observerDebounceTimer = null;
 
   let lastMetaSignature = '';
   let endingEmittedForSrc = '';
@@ -514,7 +517,14 @@
     scanTimer = setInterval(ensureVideoAttached, 900);
     progressTimer = setInterval(onProgressTimerTick, 2000);
     if (!observer && document.documentElement) {
-      observer = new MutationObserver(() => ensureVideoAttached());
+      observer = new MutationObserver(() => {
+        if (boundVideo && boundVideo.isConnected && boundVideo.readyState >= 1) return;
+        if (observerDebounceTimer) return;
+        observerDebounceTimer = setTimeout(() => {
+          observerDebounceTimer = null;
+          ensureVideoAttached();
+        }, 250);
+      });
       observer.observe(document.documentElement, { childList: true, subtree: true });
     }
   };
@@ -535,6 +545,10 @@
     if (seekTimer) {
       clearTimeout(seekTimer);
       seekTimer = null;
+    }
+    if (observerDebounceTimer) {
+      clearTimeout(observerDebounceTimer);
+      observerDebounceTimer = null;
     }
     if (observer) {
       observer.disconnect();

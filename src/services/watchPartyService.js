@@ -16,28 +16,46 @@ function getWatchPartyDocRef() {
 }
 
 export function subscribeWatchParty(callback) {
-  return onSnapshot(
+  let lastData = null;
+
+  const unsub = onSnapshot(
     getWatchPartyDocRef(),
     (snap) => {
       if (!snap.exists()) {
+        lastData = null;
         callback(null);
         return;
       }
       const data = snap.data();
       if (!data || !data.active || !data.mediaId) {
+        lastData = null;
         callback(null);
         return;
       }
       if (data.updatedAt && Date.now() - data.updatedAt > STALE_SESSION_MS) {
+        lastData = null;
         callback(null);
         return;
       }
+      lastData = data;
       callback(data);
     },
     (err) => {
       console.warn('[WatchParty] Firestore listener:', err);
     }
   );
+
+  const staleCheckTimer = setInterval(() => {
+    if (lastData?.updatedAt && Date.now() - lastData.updatedAt > STALE_SESSION_MS) {
+      lastData = null;
+      callback(null);
+    }
+  }, 60000);
+
+  return () => {
+    clearInterval(staleCheckTimer);
+    unsub();
+  };
 }
 
 export async function startOrUpdateWatchParty({
@@ -85,7 +103,8 @@ export async function updateWatchPartyMedia({
   episode,
   server,
   seq,
-  hostName
+  hostName,
+  resolvedStreamUrl = null
 }) {
   const now = Date.now();
   await setDoc(
@@ -96,6 +115,7 @@ export async function updateWatchPartyMedia({
       season: Number(season) || 1,
       episode: Number(episode) || 1,
       server,
+      resolvedStreamUrl: resolvedStreamUrl || null,
       paused: true,
       currentTime: 0,
       forceSeek: true,

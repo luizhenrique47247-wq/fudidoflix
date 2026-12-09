@@ -1,6 +1,6 @@
 // Ponte executada apenas nas abas do FudidoFlix e Cine Amor (frame 0)
 (() => {
-  const EXT_VERSION = '1.2.0';
+  const EXT_VERSION = '1.3.1';
   document.documentElement.dataset.fudidoFlixSyncExt = EXT_VERSION;
 
   let callKeepAliveActive = false;

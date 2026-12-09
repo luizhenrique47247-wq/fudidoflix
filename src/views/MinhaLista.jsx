@@ -118,17 +118,20 @@ export default function MinhaLista({ onSelectMedia, onExplore }) {
           </div>
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
-            {filteredList.map((item) => (
-              <MediaCard
-                key={`mylist-${item.id}`}
-                item={item}
-                type={item.type || item.media_type}
-                variant="portrait"
-                showRemoveButton={true}
-                onRemove={handleRemoveItem}
-                onClick={onSelectMedia}
-              />
-            ))}
+            {filteredList.map((item) => {
+              const t = item.type || item.media_type;
+              return (
+                <MediaCard
+                  key={`mylist-${t}-${item.id}`}
+                  item={item}
+                  type={t}
+                  variant="portrait"
+                  showRemoveButton={true}
+                  onRemove={handleRemoveItem}
+                  onClick={onSelectMedia}
+                />
+              );
+            })}
           </div>
         )}
       </div>

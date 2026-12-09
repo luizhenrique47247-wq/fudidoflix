@@ -1829,7 +1829,10 @@ body {
     grid-template-columns: 1fr;
   }
   .quick-reactions {
-    display: none;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
   }
 }
 

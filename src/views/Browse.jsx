@@ -24,12 +24,16 @@ export default function Browse({
   onSelectMedia,
   initialGenre,
   externalFilter,
-  hideHeaderTitle = false
+  hideHeaderTitle = false,
+  compactTop = false
 }) {
   const [items, setItems] = useState([]);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [hasMore, setHasMore] = useState(true);
+  const [fetchError, setFetchError] = useState(false);
+  const [retryToken, setRetryToken] = useState(0);
+  const sentinelRef = useRef(null);
 
   const [sortBy, setSortBy] = useState('popularity.desc');
   const [selectedFilterLabel, setSelectedFilterLabel] = useState('Todos os Gêneros');
@@ -55,8 +59,12 @@ export default function Browse({
   // Sync externalFilter from CategoryPage dropdown or initialGenre from DetailsModal
   useEffect(() => {
     resetAllFilters();
+    setSortBy('popularity.desc');
     if (initialGenre) {
       setGenre(initialGenre);
+      const raw = type === 'movie' ? movieFilters : tvFilters;
+      const found = raw.find((f) => f.type === 'genre' && String(f.value) === String(initialGenre));
+      if (found?.name) setSelectedFilterLabel(found.name);
     } else if (externalFilter) {
       applyFilterSpec(externalFilter.type, externalFilter.value, externalFilter.name);
     }
@@ -109,6 +117,7 @@ export default function Browse({
     const fetchGridData = async () => {
       if (!filterChanged && !hasMore && page > 1) return;
       setLoading(true);
+      setFetchError(false);
 
       const typeForEndpoint = type === 'anime' ? 'tv' : type;
       let actualGenre = genre;
@@ -150,11 +159,18 @@ export default function Browse({
               setHasMore(false);
             }
           }
+        } else if (data === null) {
+          setFetchError(true);
+          setHasMore(false);
         } else {
           setHasMore(false);
         }
       } catch (error) {
-        console.error('Erro ao buscar itens do grid:', error);
+        if (!cancelled) {
+          console.error('Erro ao buscar itens do grid:', error);
+          setFetchError(true);
+          setHasMore(false);
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -164,22 +180,25 @@ export default function Browse({
     return () => {
       cancelled = true;
     };
-  }, [filterKey, page]);
+  }, [filterKey, page, retryToken]);
 
-  // Infinite Scroll
+  // Infinite Scroll via IntersectionObserver
   useEffect(() => {
-    const handleScroll = () => {
-      if (loading || !hasMore) return;
-      const isNearBottom =
-        window.innerHeight + window.scrollY >= document.documentElement.offsetHeight - 500;
-      if (isNearBottom) {
-        setPage((prev) => prev + 1);
-      }
-    };
+    const sentinel = sentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
 
-    window.addEventListener('scroll', handleScroll);
-    return () => window.removeEventListener('scroll', handleScroll);
-  }, [loading, hasMore]);
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting) && !loading && hasMore && !fetchError) {
+          setPage((prev) => prev + 1);
+        }
+      },
+      { rootMargin: '500px' }
+    );
+
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [loading, hasMore, fetchError]);
 
   const rawFilters = type === 'movie' ? movieFilters : tvFilters;
   const filterOptions = rawFilters.map((f) =>
@@ -219,7 +238,7 @@ export default function Browse({
   return (
     <div
       className={`${
-        hideHeaderTitle ? 'pt-4' : 'pt-20 md:pt-24'
+        hideHeaderTitle || compactTop ? 'pt-4' : 'pt-20 md:pt-24'
       } px-4 md:px-14 pb-20 route-transition bg-[#141414]`}
     >
       {/* Controls & Title Bar */}
@@ -306,8 +325,26 @@ export default function Browse({
 
       {/* Grid Results (Official 2:3 Vertical Poster Cards) */}
       {items.length === 0 && !loading ? (
-        <div className="text-center py-24 text-zinc-400 font-medium">
-          Nenhum resultado encontrado para estes filtros.
+        <div className="text-center py-24 text-zinc-400 font-medium space-y-3">
+          <p>
+            {fetchError
+              ? 'Erro ao carregar o catálogo. Verifique sua conexão.'
+              : 'Nenhum resultado encontrado para estes filtros.'}
+          </p>
+          {fetchError && (
+            <button
+              type="button"
+              onClick={() => {
+                setHasMore(true);
+                setFetchError(false);
+                setRetryToken((t) => t + 1);
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-white hover:bg-white/85 text-black font-bold text-xs rounded-[4px] cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Tentar novamente</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
@@ -322,6 +359,25 @@ export default function Browse({
           ))}
         </div>
       )}
+
+      {items.length > 0 && fetchError && !loading && (
+        <div className="text-center pt-6">
+          <button
+            type="button"
+            onClick={() => {
+              setHasMore(true);
+              setFetchError(false);
+              setRetryToken((t) => t + 1);
+            }}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/20 text-white font-semibold text-xs rounded-[4px] border border-white/15 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Carregar mais</span>
+          </button>
+        </div>
+      )}
+
+      <div ref={sentinelRef} className="h-4 w-full" aria-hidden="true" />
 
       {/* Shimmer Loading Skeletons (2:3) */}
       {loading && (

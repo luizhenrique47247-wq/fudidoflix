@@ -121,10 +121,23 @@ export default function NetflixHoverCard({
 
   useEffect(() => {
     setIsInList(Storage.isItemInMyList(item.id, itemType));
-    const handleSync = () => setIsInList(Storage.isItemInMyList(item.id, itemType));
+    const handleSync = (e) => {
+      const k = e?.detail?.key;
+      if (k && !String(k).includes('MyList')) return;
+      setIsInList(Storage.isItemInMyList(item.id, itemType));
+    };
     window.addEventListener('fudidoFlixStorageUpdated', handleSync);
     return () => window.removeEventListener('fudidoFlixStorageUpdated', handleSync);
   }, [item.id, itemType]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
 
   // Lazily enrich legacy saved items missing metadata when expanded or in landscape mode
   useEffect(() => {
@@ -223,8 +236,8 @@ export default function NetflixHoverCard({
   useEffect(() => {
     if (!isExpanded) return;
     const closeOnScroll = () => setIsExpanded(false);
-    window.addEventListener('scroll', closeOnScroll, { passive: true });
-    return () => window.removeEventListener('scroll', closeOnScroll);
+    window.addEventListener('scroll', closeOnScroll, { capture: true, passive: true });
+    return () => window.removeEventListener('scroll', closeOnScroll, { capture: true });
   }, [isExpanded]);
 
   if (!posterPath && !backdropPath) return null;
@@ -324,6 +337,10 @@ export default function NetflixHoverCard({
 
   const handlePlayClick = (e) => {
     e.stopPropagation();
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     setIsExpanded(false);
     if (onPlayItem) {
       onPlayItem(item.id, itemType, resolvedItem);
@@ -334,6 +351,10 @@ export default function NetflixHoverCard({
 
   const handleInfoClick = (e) => {
     e.stopPropagation();
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     setIsExpanded(false);
     if (onClickItem) {
       onClickItem(item.id, itemType, 'info');
@@ -352,7 +373,10 @@ export default function NetflixHoverCard({
     resolvedItem.first_air_date ||
     ''
   ).substring(0, 4);
-  const relevance = Math.round((resolvedItem.vote_average || 8.4) * 10);
+  const relevance =
+    resolvedItem.vote_average && Number(resolvedItem.vote_average) > 0
+      ? Math.round(Number(resolvedItem.vote_average) * 10)
+      : null;
   const titleText = resolvedItem.title || resolvedItem.name;
 
   let genreNames = [];
@@ -461,7 +485,7 @@ export default function NetflixHoverCard({
               width: `${portalCoords.width}px`,
               minHeight: !isLandscape && portalCoords.minHeight ? `${portalCoords.minHeight}px` : undefined
             }}
-            className="z-[110] bg-[#181818] rounded-md shadow-[0_20px_55px_rgba(0,0,0,0.95)] border border-white/15 overflow-hidden cursor-pointer animate-hover-card select-none flex flex-col"
+            className="z-[80] bg-[#181818] rounded-md shadow-[0_20px_55px_rgba(0,0,0,0.95)] border border-white/15 overflow-hidden cursor-pointer animate-hover-card select-none flex flex-col"
           >
             {isLandscape ? (
               <div className="relative w-full aspect-video bg-zinc-900 overflow-hidden shrink-0">
@@ -487,6 +511,27 @@ export default function NetflixHoverCard({
                     </h4>
                   )}
                 </div>
+
+                {showRemoveButton && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      setIsExpanded(false);
+                      handleRemoveClick(e);
+                    }}
+                    className="absolute top-2.5 right-2.5 z-20 w-7 h-7 rounded-full bg-black/80 hover:bg-[#E50914] text-white flex items-center justify-center border border-white/25 transition-colors cursor-pointer"
+                    title="Remover"
+                    aria-label="Remover"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {showProgress && progressWidth > 0 && (
+                  <div className="absolute inset-x-0 bottom-0 h-[3px] bg-zinc-700/90 pointer-events-none z-20">
+                    <div className="h-full bg-[#E50914]" style={{ width: `${progressWidth}%` }} />
+                  </div>
+                )}
               </div>
             ) : (
               <div className="relative w-full aspect-[4/5] bg-zinc-900 overflow-hidden shrink-0">
@@ -527,7 +572,7 @@ export default function NetflixHoverCard({
                   </button>
                 )}
 
-                {showProgress && (
+                {showProgress && progressWidth > 0 && (
                   <div className="absolute inset-x-0 bottom-0 h-[3px] bg-zinc-700/90 pointer-events-none z-20">
                     <div className="h-full bg-[#E50914]" style={{ width: `${progressWidth}%` }} />
                   </div>
@@ -575,7 +620,9 @@ export default function NetflixHoverCard({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-                <span className="text-[#46d369] font-bold">{relevance}% relevante</span>
+                {relevance !== null && (
+                  <span className="text-[#46d369] font-bold">{relevance}% relevante</span>
+                )}
                 {resolvedItem.vote_average ? (
                   <span className="inline-flex items-center gap-0.5 text-amber-400 font-bold text-[11px]">
                     <Star className="w-3 h-3 fill-amber-400 stroke-amber-400" />

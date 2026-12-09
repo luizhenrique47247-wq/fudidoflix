@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Bell, CheckCircle2, AlertCircle, X } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Info, CheckCircle2, AlertCircle, X } from 'lucide-react';
 
 /**
  * Dispatches a global Netflix-style toast notification.
@@ -17,31 +17,51 @@ export function showToast(message, type = 'info') {
  */
 export default function ToastContainer() {
   const [toasts, setToasts] = useState([]);
+  const timersRef = useRef(new Map());
 
   useEffect(() => {
+    const timers = timersRef.current;
+
     const handleToast = (e) => {
       const { id, message, type } = e.detail || {};
       if (!message) return;
 
       setToasts((prev) => [...prev.slice(-2), { id, message, type }]);
 
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        timers.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, 4200);
+      timers.set(id, timer);
     };
 
     window.addEventListener('fudidoFlixToast', handleToast);
-    return () => window.removeEventListener('fudidoFlixToast', handleToast);
+    return () => {
+      window.removeEventListener('fudidoFlixToast', handleToast);
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
   }, []);
 
   const dismiss = (id) => {
+    const timer = timersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      timersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   };
 
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed bottom-6 left-4 sm:left-6 z-[250] flex flex-col gap-2.5 max-w-sm w-[calc(100vw-2rem)] pointer-events-none select-none">
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed top-20 right-4 sm:right-6 z-[250] flex flex-col gap-2.5 max-w-sm w-[calc(100vw-2rem)] pointer-events-none select-none"
+    >
       {toasts.map((toast) => {
         const isSuccess = toast.type === 'success';
         const isError = toast.type === 'error';
@@ -49,7 +69,7 @@ export default function ToastContainer() {
           ? 'bg-emerald-500'
           : isError
           ? 'bg-[#E50914]'
-          : 'bg-[#E50914]';
+          : 'bg-zinc-400';
 
         return (
           <div
@@ -63,7 +83,7 @@ export default function ToastContainer() {
                     ? 'bg-emerald-500/15 text-emerald-400'
                     : isError
                     ? 'bg-red-500/15 text-[#E50914]'
-                    : 'bg-red-500/15 text-[#E50914]'
+                    : 'bg-white/10 text-zinc-200'
                 }`}
               >
                 {isSuccess ? (
@@ -71,7 +91,7 @@ export default function ToastContainer() {
                 ) : isError ? (
                   <AlertCircle className="w-4 h-4" />
                 ) : (
-                  <Bell className="w-4 h-4" />
+                  <Info className="w-4 h-4" />
                 )}
               </div>
 
@@ -80,6 +100,7 @@ export default function ToastContainer() {
               </span>
 
               <button
+                type="button"
                 onClick={() => dismiss(toast.id)}
                 className="p-1 text-zinc-500 hover:text-white transition-colors cursor-pointer shrink-0"
                 aria-label="Fechar aviso"

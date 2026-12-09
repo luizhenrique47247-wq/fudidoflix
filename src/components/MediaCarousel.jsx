@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useId, useCallback } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import NetflixHoverCard from './NetflixHoverCard';
 
@@ -14,30 +14,50 @@ export default function MediaCarousel({
   type
 }) {
   const containerRef = useRef(null);
+  const rafRef = useRef(null);
+  const svgGradPrefix = useId().replace(/:/g, '');
   const [showLeftArrow, setShowLeftArrow] = useState(false);
   const [showRightArrow, setShowRightArrow] = useState(false);
   const [pageInfo, setPageInfo] = useState({ current: 0, total: 1 });
 
   const resolvedVariant = variant || 'portrait';
 
-  const checkScroll = () => {
+  const measureScroll = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
     const { scrollLeft, scrollWidth, clientWidth } = el;
-    setShowLeftArrow(scrollLeft > 12);
-    setShowRightArrow(scrollLeft < scrollWidth - clientWidth - 12);
+    const nextLeft = scrollLeft > 12;
+    const nextRight = scrollLeft < scrollWidth - clientWidth - 12;
+    setShowLeftArrow((prev) => (prev === nextLeft ? prev : nextLeft));
+    setShowRightArrow((prev) => (prev === nextRight ? prev : nextRight));
 
     const totalPages = Math.max(1, Math.min(6, Math.ceil(scrollWidth / Math.max(1, clientWidth))));
     const maxScroll = Math.max(1, scrollWidth - clientWidth);
     const current = Math.min(totalPages - 1, Math.round((scrollLeft / maxScroll) * (totalPages - 1)));
-    setPageInfo({ current, total: totalPages });
-  };
+    setPageInfo((prev) =>
+      prev.current === current && prev.total === totalPages ? prev : { current, total: totalPages }
+    );
+  }, []);
+
+  const checkScroll = useCallback(() => {
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      measureScroll();
+    });
+  }, [measureScroll]);
 
   useEffect(() => {
-    checkScroll();
-    window.addEventListener('resize', checkScroll);
-    return () => window.removeEventListener('resize', checkScroll);
-  }, [items]);
+    measureScroll();
+    window.addEventListener('resize', checkScroll, { passive: true });
+    return () => {
+      window.removeEventListener('resize', checkScroll);
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [items, measureScroll, checkScroll]);
 
   const scroll = (direction) => {
     const el = containerRef.current;
@@ -84,7 +104,7 @@ export default function MediaCarousel({
           <button
             type="button"
             onClick={() => scroll(-1)}
-            className="absolute left-0 top-0 bottom-0 w-10 md:w-14 z-30 flex items-center justify-center bg-black/55 hover:bg-black/75 text-white cursor-pointer transition-opacity duration-200 opacity-0 group-hover/row:opacity-100 rounded-r-[4px]"
+            className="absolute left-0 top-0 bottom-0 w-10 md:w-14 z-30 flex items-center justify-center bg-black/55 hover:bg-black/75 text-white cursor-pointer transition-opacity duration-200 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 rounded-r-[4px]"
             aria-label="Rolar para esquerda"
           >
             <ChevronLeft className="w-7 h-7 md:w-9 md:h-9 transition-transform hover:scale-125" />
@@ -122,7 +142,7 @@ export default function MediaCarousel({
                     viewBox={viewBox}
                   >
                     <defs>
-                      <linearGradient id={`top10Stroke-${rank}`} x1="0%" y1="0%" x2="0%" y2="100%">
+                      <linearGradient id={`top10Stroke-${svgGradPrefix}-${rank}`} x1="0%" y1="0%" x2="0%" y2="100%">
                         <stop offset="0%" stopColor="#9ca3af" />
                         <stop offset="55%" stopColor="#52525b" />
                         <stop offset="100%" stopColor="#27272a" />
@@ -135,7 +155,7 @@ export default function MediaCarousel({
                         fontWeight="900"
                         fontFamily="'Bebas Neue', 'Impact', sans-serif"
                         fill="#141414"
-                        stroke={`url(#top10Stroke-${rank})`}
+                        stroke={`url(#top10Stroke-${svgGradPrefix}-${rank})`}
                         strokeWidth="4"
                         strokeLinejoin="round"
                       >
@@ -197,7 +217,7 @@ export default function MediaCarousel({
           <button
             type="button"
             onClick={() => scroll(1)}
-            className="absolute right-0 top-0 bottom-0 w-10 md:w-14 z-30 flex items-center justify-center bg-black/55 hover:bg-black/75 text-white cursor-pointer transition-opacity duration-200 opacity-0 group-hover/row:opacity-100 rounded-l-[4px]"
+            className="absolute right-0 top-0 bottom-0 w-10 md:w-14 z-30 flex items-center justify-center bg-black/55 hover:bg-black/75 text-white cursor-pointer transition-opacity duration-200 opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 rounded-l-[4px]"
             aria-label="Rolar para direita"
           >
             <ChevronRight className="w-7 h-7 md:w-9 md:h-9 transition-transform hover:scale-125" />

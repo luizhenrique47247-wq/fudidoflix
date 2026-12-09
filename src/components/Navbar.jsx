@@ -11,10 +11,10 @@ import {
   Dices,
   Users,
   ChevronDown,
-  Sparkles
+  Sparkles,
+  CalendarDays
 } from 'lucide-react';
 import * as Storage from '../services/storageService';
-import { showToast } from './ToastContainer';
 
 export default function Navbar({
   activeTab,
@@ -50,7 +50,7 @@ export default function Navbar({
     const handleScroll = () => {
       setScrolled(window.scrollY > 20);
     };
-    window.addEventListener('scroll', handleScroll);
+    window.addEventListener('scroll', handleScroll, { passive: true });
 
     const handleStorageUpdate = (e) => {
       if (!e.detail?.key || e.detail.key === 'Inbox') {
@@ -153,6 +153,10 @@ export default function Navbar({
   };
 
   const handleTabSelect = (tabId) => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
     if (searchQuery) {
       setSearchQuery('');
       setSearchOpen(false);
@@ -166,6 +170,11 @@ export default function Navbar({
     { id: 'movie', name: 'Filmes' },
     { id: 'anime', name: 'Animes' },
     { id: 'minha-lista', name: 'Minha lista' },
+    {
+      id: 'estreias',
+      name: 'Estreias',
+      icon: <CalendarDays className="w-3.5 h-3.5 mr-1 inline-block opacity-85" />
+    },
     { id: 'sorte', name: 'Sorte', icon: <Dices className="w-3.5 h-3.5 mr-1 inline-block opacity-85" /> }
   ];
 
@@ -183,7 +192,7 @@ export default function Navbar({
           <button
             type="button"
             onClick={() => handleTabSelect('inicio')}
-            className="font-brand text-2xl sm:text-3xl md:text-[34px] text-[#E50914] cursor-pointer tracking-wider hover:brightness-110 transition-all select-none leading-none focus:outline-none"
+            className="font-brand text-2xl sm:text-3xl md:text-[34px] text-[#E50914] cursor-pointer tracking-wider hover:brightness-110 transition-all select-none leading-none focus:outline-none focus-visible:ring-2 focus-visible:ring-white/70 rounded"
           >
             FUDIDOFLIX
           </button>
@@ -194,8 +203,9 @@ export default function Navbar({
               return (
                 <button
                   key={item.id}
+                  type="button"
                   onClick={() => handleTabSelect(item.id)}
-                  className={`text-sm transition-colors duration-200 cursor-pointer flex items-center focus:outline-none ${
+                  className={`text-sm transition-colors duration-200 cursor-pointer flex items-center focus:outline-none focus-visible:ring-2 focus-visible:ring-white/70 rounded px-1 ${
                     isActive
                       ? 'text-white font-bold'
                       : 'text-[#e5e5e5]/80 hover:text-[#b3b3b3] font-normal'
@@ -272,7 +282,7 @@ export default function Navbar({
             </button>
 
             {notificationsOpen && (
-              <div className="absolute top-11 right-0 w-80 sm:w-96 bg-[#181818] border border-white/15 rounded-md shadow-[0_20px_50px_rgba(0,0,0,0.95)] overflow-hidden z-50 animate-scale-up">
+              <div className="absolute top-11 right-0 w-[calc(100vw-2rem)] sm:w-96 max-w-sm bg-[#181818] border border-white/15 rounded-md shadow-[0_20px_50px_rgba(0,0,0,0.95)] overflow-hidden z-50 animate-scale-up">
                 <div className="flex justify-between items-center px-4 py-3 border-b border-white/10 bg-[#121215]">
                   <div className="flex items-center gap-2">
                     <h4 className="font-bold text-white text-sm">Notificações</h4>
@@ -341,8 +351,9 @@ export default function Navbar({
                         <button
                           type="button"
                           onClick={(e) => handleClearNotification(e, item.uniqueId)}
-                          className="p-1 text-zinc-500 hover:text-white opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                          className="p-1 text-zinc-500 hover:text-white opacity-75 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity cursor-pointer"
                           title="Remover"
+                          aria-label="Remover notificação"
                         >
                           <X className="w-4 h-4" />
                         </button>

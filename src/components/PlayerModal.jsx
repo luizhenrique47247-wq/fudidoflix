@@ -189,6 +189,9 @@ export default function PlayerModal({
   const directLastProgressEmitRef = useRef(0);
   const directAudioRef = useRef({ ctx: null, source: null, compressor: null, gain: null, videoEl: null });
   const preDuckDirectVolumeRef = useRef(null);
+  const directDuckRampRef = useRef(null);
+  const hasClosedRef = useRef(false);
+  const handleNextEpisodeRef = useRef(null);
 
   // Watch Party ("Assistir Juntos") + Extensão Chrome Bridge
   const myWpClientId = getWatchPartyClientId();
@@ -198,6 +201,13 @@ export default function PlayerModal({
   );
   const [extVideoConnected, setExtVideoConnected] = useState(false);
   const watchPartyOnRef = useRef(watchPartyOn);
+  const isWatchPartyHostRef = useRef(
+    Boolean(
+      initialWatchParty &&
+        watchPartySession?.hostId &&
+        watchPartySession.hostId === myWpClientId
+    )
+  );
   const wpSessionIdRef = useRef(
     initialWatchParty && watchPartySession?.sessionId ? watchPartySession.sessionId : null
   );
@@ -451,15 +461,43 @@ export default function PlayerModal({
       } else if (msg.type === 'FF_DUCK_MEDIA') {
         const v = videoRef.current;
         if (v) {
+          const rampVolume = (targetVol, durationMs = 240) => {
+            if (directDuckRampRef.current) {
+              clearInterval(directDuckRampRef.current);
+              directDuckRampRef.current = null;
+            }
+            const clampedTarget = Math.max(0, Math.min(1, Number(targetVol)));
+            const startVol = Math.max(0, Math.min(1, Number(v.volume ?? 1)));
+            const steps = 10;
+            const stepMs = Math.max(16, Math.round(durationMs / steps));
+            let step = 0;
+            directDuckRampRef.current = setInterval(() => {
+              step += 1;
+              const ratio = Math.min(1, step / steps);
+              try {
+                v.volume = Math.max(0, Math.min(1, startVol + (clampedTarget - startVol) * ratio));
+              } catch {
+                clearInterval(directDuckRampRef.current);
+                directDuckRampRef.current = null;
+                return;
+              }
+              if (step >= steps) {
+                clearInterval(directDuckRampRef.current);
+                directDuckRampRef.current = null;
+              }
+            }, stepMs);
+          };
+
           if (msg.active) {
             if (preDuckDirectVolumeRef.current === null) {
               preDuckDirectVolumeRef.current = Math.max(0, Math.min(1, Number(v.volume ?? 1)));
             }
             const factor = Math.max(0.15, Math.min(0.7, Number(msg.factor || 0.35)));
-            v.volume = Math.max(0.05, preDuckDirectVolumeRef.current * factor);
+            rampVolume(Math.max(0.05, preDuckDirectVolumeRef.current * factor), 240);
           } else if (preDuckDirectVolumeRef.current !== null) {
-            v.volume = preDuckDirectVolumeRef.current;
+            const target = preDuckDirectVolumeRef.current;
             preDuckDirectVolumeRef.current = null;
+            rampVolume(target, 420);
           }
         }
       } else if (msg.type === 'FF_AUTOPLAY_BLOCKED') {
@@ -503,6 +541,7 @@ export default function PlayerModal({
       window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_PLAYER_OPEN', open: false }, '*');
     };
 
+    hasClosedRef.current = false;
     window.addEventListener('message', handleExtMessage);
     window.addEventListener('pagehide', handlePageHide);
     window.postMessage(
@@ -519,16 +558,18 @@ export default function PlayerModal({
     return () => {
       window.removeEventListener('message', handleExtMessage);
       window.removeEventListener('pagehide', handlePageHide);
-      const latest = latestProgressRef.current;
-      if (latest.duration > 30 && latest.currentTime > 0) {
-        handleProgressTick({
-          currentTime: latest.currentTime,
-          duration: latest.duration,
-          reason: 'close'
-        });
+      if (!hasClosedRef.current) {
+        const latest = latestProgressRef.current;
+        if (latest.duration > 30 && latest.currentTime > 0) {
+          handleProgressTick({
+            currentTime: latest.currentTime,
+            duration: latest.duration,
+            reason: 'close'
+          });
+        }
+        window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_PLAYER_OPEN', open: false }, '*');
+        window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: false }, '*');
       }
-      window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_PLAYER_OPEN', open: false }, '*');
-      window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: false }, '*');
     };
   }, [isTrailer]);
 
@@ -713,29 +754,37 @@ export default function PlayerModal({
   // Load episodes of selected season in side drawer
   useEffect(() => {
     if (type !== 'tv' || !epListOpen) return;
+    let cancelled = false;
 
     const loadEpisodes = async () => {
       setLoadingEpisodes(true);
       try {
         const data = await fetchTMDB(`/tv/${id}/season/${selectedEpListSeason}`);
-        if (data?.episodes) {
+        if (!cancelled && data?.episodes) {
           setEpListEpisodes(data.episodes);
         }
       } catch (e) {
-        console.error('Erro ao carregar episódios da temporada:', e);
+        if (!cancelled) {
+          console.error('Erro ao carregar episódios da temporada:', e);
+        }
       } finally {
-        setLoadingEpisodes(false);
+        if (!cancelled) {
+          setLoadingEpisodes(false);
+        }
       }
     };
 
     loadEpisodes();
+    return () => {
+      cancelled = true;
+    };
   }, [id, type, selectedEpListSeason, epListOpen]);
 
   useEffect(() => {
     const isCustomVideo = Boolean(
       resolvedStreamUrl &&
-        currentSeason === (initialSeason || 1) &&
-        currentEpisode === (initialEpisode || 1)
+        currentSeason === normalizedInitialSeason &&
+        currentEpisode === normalizedInitialEpisode
     );
     if (!isCustomVideo || !videoRef.current || !playerUrl) return;
 
@@ -743,13 +792,13 @@ export default function PlayerModal({
     video.src = playerUrl;
     video.load();
     video.play().catch((err) => console.log('Direct video autoplay blocked:', err));
-  }, [playerUrl, currentSeason, currentEpisode, resolvedStreamUrl, initialSeason, initialEpisode]);
+  }, [playerUrl, currentSeason, currentEpisode, resolvedStreamUrl, normalizedInitialSeason, normalizedInitialEpisode]);
 
   const isDirectVideo = Boolean(
     type === 'channel' ||
       (resolvedStreamUrl &&
-        currentSeason === (initialSeason || 1) &&
-        currentEpisode === (initialEpisode || 1))
+        currentSeason === normalizedInitialSeason &&
+        currentEpisode === normalizedInitialEpisode)
   );
 
   // Recebe eventos remotos da Watch Party (Firestore -> Extensão / Player)
@@ -878,11 +927,13 @@ export default function PlayerModal({
   const handleToggleWatchParty = async () => {
     if (watchPartyOn) {
       const sid = wpSessionIdRef.current;
+      const wasHost = isWatchPartyHostRef.current;
       wpConfirmedActiveRef.current = false;
       wpSessionIdRef.current = null;
+      isWatchPartyHostRef.current = false;
       setWatchPartyOn(false);
       setExtVideoConnected(false);
-      if (sid && watchPartySession?.active) {
+      if (wasHost && sid && watchPartySession?.active) {
         stopWatchParty(sid).catch(() => {});
       }
       showToast('Assistir Juntos desligado.', 'info');
@@ -899,6 +950,7 @@ export default function PlayerModal({
       wpSeqRef.current = Number(watchPartySession.seq || 1);
       lastHandledSeqRef.current = Number(watchPartySession.seq || 0);
       wpConfirmedActiveRef.current = true;
+      isWatchPartyHostRef.current = watchPartySession.hostId === myWpClientId;
       setWatchPartyOn(true);
       showToast('❤️ Conectado na sessão do seu amor!', 'success');
       return;
@@ -909,6 +961,7 @@ export default function PlayerModal({
     wpSeqRef.current = 1;
     lastHandledSeqRef.current = 1;
     wpConfirmedActiveRef.current = false;
+    isWatchPartyHostRef.current = true;
     setWatchPartyOn(true);
 
     try {
@@ -1054,6 +1107,10 @@ export default function PlayerModal({
 
   useEffect(() => {
     return () => {
+      if (directDuckRampRef.current) {
+        clearInterval(directDuckRampRef.current);
+        directDuckRampRef.current = null;
+      }
       if (directAudioRef.current.ctx) {
         directAudioRef.current.ctx.close().catch(() => {});
         directAudioRef.current = { ctx: null, source: null, compressor: null, gain: null, videoEl: null };
@@ -1085,34 +1142,45 @@ export default function PlayerModal({
     );
   };
 
+  const resolveTvSwitchServer = () => {
+    if (type === 'tv' && server === 'viewplayer') {
+      setServer('autoembed');
+      showToast('Servidor alternado para AutoEmbed HD para carregar o episódio.', 'info');
+      return 'autoembed';
+    }
+    return server;
+  };
+
   const handleNextEpisode = () => {
     setAutoNextCountdown(null);
     const currentSeasonData = seasons.find((s) => s.season_number === currentSeason);
     const maxEpisodes = currentSeasonData ? currentSeasonData.episode_count : 99;
+    const nextServer = resolveTvSwitchServer();
 
     if (currentEpisode < maxEpisodes) {
       const nextEp = currentEpisode + 1;
       setCurrentEpisode(nextEp);
-      broadcastMediaChange(currentSeason, nextEp, server);
+      broadcastMediaChange(currentSeason, nextEp, nextServer);
     } else {
-      const nextSeasonIdx = seasons.findIndex((s) => s.season_number === currentSeason) + 1;
-      if (nextSeasonIdx < seasons.length) {
-        const nextSeason = seasons[nextSeasonIdx].season_number;
+      const curIdx = seasons.findIndex((s) => s.season_number === currentSeason);
+      if (curIdx !== -1 && curIdx + 1 < seasons.length) {
+        const nextSeason = seasons[curIdx + 1].season_number;
         setCurrentSeason(nextSeason);
         setSelectedEpListSeason(nextSeason);
         setCurrentEpisode(1);
-        broadcastMediaChange(nextSeason, 1, server);
+        broadcastMediaChange(nextSeason, 1, nextServer);
       } else {
         showToast('Você chegou ao último episódio da série!', 'info');
       }
     }
   };
+  handleNextEpisodeRef.current = handleNextEpisode;
 
   useEffect(() => {
     if (autoNextCountdown === null) return;
     if (autoNextCountdown <= 0) {
       setAutoNextCountdown(null);
-      handleNextEpisode();
+      handleNextEpisodeRef.current?.();
       return;
     }
     const timer = setTimeout(() => {
@@ -1122,24 +1190,58 @@ export default function PlayerModal({
   }, [autoNextCountdown]);
 
   const handleClose = () => {
-    const latest = latestProgressRef.current;
-    if (latest.duration > 30 && latest.currentTime > 0) {
-      handleProgressTick({
-        currentTime: latest.currentTime,
-        duration: latest.duration,
-        reason: 'close'
-      });
+    if (!hasClosedRef.current) {
+      hasClosedRef.current = true;
+      const latest = latestProgressRef.current;
+      if (latest.duration > 30 && latest.currentTime > 0) {
+        handleProgressTick({
+          currentTime: latest.currentTime,
+          duration: latest.duration,
+          reason: 'close'
+        });
+      }
+      if (watchPartyOn && wpSessionIdRef.current && watchPartySession?.active && isWatchPartyHostRef.current) {
+        stopWatchParty(wpSessionIdRef.current).catch(() => {});
+      }
+      window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_PLAYER_OPEN', open: false }, '*');
+      window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: false }, '*');
     }
-    if (watchPartyOn && wpSessionIdRef.current && watchPartySession?.active) {
-      stopWatchParty(wpSessionIdRef.current).catch(() => {});
-    }
-    window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_PLAYER_OPEN', open: false }, '*');
-    window.postMessage({ source: 'FF_SYNC_APP', type: 'FF_SET_SYNC_ACTIVE', active: false }, '*');
     onClose();
     if (onPlayerClose) {
       onPlayerClose();
     }
   };
+
+  const escapeStateRef = useRef({});
+  escapeStateRef.current = { enhancementsOpen, epListOpen, serverMenuOpen, handleClose };
+
+  useEffect(() => {
+    const origBody = document.body.style.overflow;
+    const origHtml = document.documentElement.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+
+    const handleKey = (e) => {
+      if (e.key === 'Escape') {
+        const cur = escapeStateRef.current;
+        if (cur.enhancementsOpen) {
+          setEnhancementsOpen(false);
+        } else if (cur.epListOpen) {
+          setEpListOpen(false);
+        } else if (cur.serverMenuOpen) {
+          setServerMenuOpen(false);
+        } else {
+          cur.handleClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.body.style.overflow = origBody;
+      document.documentElement.style.overflow = origHtml;
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, []);
 
   const serverOptions = [
     {
@@ -1193,13 +1295,42 @@ export default function PlayerModal({
     enhancements.zoom219;
 
   return (
-    <div className="fixed inset-0 z-[120] bg-black flex flex-col select-none overflow-hidden animate-fade-in">
-      {/* Top hover strip to wake up HUD when hidden */}
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={mediaTitle}
+      className="fixed inset-0 z-[120] bg-black flex flex-col select-none overflow-hidden animate-fade-in"
+    >
+      {/* Backdrop outside transformed HUD for Adjustments & Episode drawer */}
+      {(enhancementsOpen || epListOpen) && (
+        <div
+          className="fixed inset-0 z-35"
+          onClick={() => {
+            setEnhancementsOpen(false);
+            setEpListOpen(false);
+          }}
+        />
+      )}
+
+      {/* Top hover/touch strip to wake up HUD when hidden */}
       <div
         onMouseEnter={revealHud}
         onMouseMove={revealHud}
+        onTouchStart={revealHud}
         className="absolute top-0 left-0 right-0 h-14 z-30 pointer-events-auto"
       />
+
+      {/* Touch helper pill to restore controls when HUD is hidden on mobile */}
+      {!hudVisible && !serverMenuOpen && !epListOpen && !enhancementsOpen && (
+        <button
+          type="button"
+          onClick={revealHud}
+          className="sm:hidden absolute top-3 left-3 z-35 px-2.5 py-1.5 rounded-full bg-black/65 border border-white/20 text-white text-[11px] font-semibold backdrop-blur-md"
+          aria-label="Mostrar controles"
+        >
+          Controles
+        </button>
+      )}
 
       {/* Netflix Auto-Hiding Top HUD */}
       <div
@@ -1268,7 +1399,7 @@ export default function PlayerModal({
                   )}
                   <span className="hidden xl:inline">Pop-ups</span>
                   {blockedPopupsCount > 0 && (
-                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-emerald-500 text-black leading-tight">
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500 text-black leading-tight">
                       {blockedPopupsCount}
                     </span>
                   )}
@@ -1297,12 +1428,7 @@ export default function PlayerModal({
                 </button>
 
                 {enhancementsOpen && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-40"
-                      onClick={() => setEnhancementsOpen(false)}
-                    />
-                    <div className="absolute right-0 top-full mt-2 w-72 sm:w-80 bg-[#141417]/95 backdrop-blur-md border border-white/15 rounded-lg shadow-[0_20px_50px_rgba(0,0,0,0.95)] p-4 z-50 text-white space-y-4">
+                  <div className="fixed sm:absolute right-2 left-2 sm:left-auto sm:right-0 top-16 sm:top-full sm:mt-2 sm:w-80 max-w-sm mx-auto sm:mx-0 max-h-[75vh] overflow-y-auto bg-[#141417]/95 backdrop-blur-md border border-white/15 rounded-lg shadow-[0_20px_50px_rgba(0,0,0,0.95)] p-4 z-50 text-white space-y-4">
                       <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
                         <span className="text-sm font-bold flex items-center gap-2">
                           <SlidersHorizontal className="w-4 h-4 text-[#E50914]" />
@@ -1451,7 +1577,6 @@ export default function PlayerModal({
                         </p>
                       )}
                     </div>
-                  </>
                 )}
               </div>
 
@@ -1704,7 +1829,12 @@ export default function PlayerModal({
 
       {/* Slide-out TV Episodes Guide Drawer */}
       {type === 'tv' && !isTrailer && (
-        <div className={`player-episode-panel shadow-2xl ${epListOpen ? 'visible' : ''}`}>
+        <div
+          aria-hidden={!epListOpen}
+          className={`player-episode-panel shadow-2xl ${
+            epListOpen ? 'visible pointer-events-auto' : 'pointer-events-none'
+          }`}
+        >
           <div className="flex justify-between items-center px-5 py-4 border-b border-white/10">
             <h4 className="text-lg font-bold text-white">Episódios</h4>
             <button
@@ -1750,9 +1880,10 @@ export default function PlayerModal({
                   <li
                     key={ep.id}
                     onClick={() => {
+                      const nextServer = resolveTvSwitchServer();
                       setCurrentSeason(selectedEpListSeason);
                       setCurrentEpisode(ep.episode_number);
-                      broadcastMediaChange(selectedEpListSeason, ep.episode_number, server);
+                      broadcastMediaChange(selectedEpListSeason, ep.episode_number, nextServer);
                     }}
                     className={`p-4 flex gap-3 hover:bg-white/5 cursor-pointer transition-colors ${
                       isActive ? 'bg-white/10 border-l-[3px] border-[#E50914] pl-3.5' : ''

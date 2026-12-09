@@ -2,7 +2,8 @@
   "name": "FudidoFlix",
   "short_name": "FudidoFlix",
   "description": "O Seu Streaming, As Suas Regras",
-  "start_url": "./home.html",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#141414",
   "theme_color": "#E50914",
@@ -17,7 +18,7 @@
       "src": "./imgapp.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any"
+      "purpose": "any maskable"
     }
   ]
 }

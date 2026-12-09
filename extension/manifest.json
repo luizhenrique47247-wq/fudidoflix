@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "FudidoFlix Plus — Sync, Progresso & Cine Amor",
-  "version": "1.2.0",
+  "version": "1.3.1",
   "description": "Sincroniza Watch Party, salva progresso real, habilita Auto-Next, bloqueia pop-ups nos embeds e ativa Audio Ducking e Anti-Sleep no Cine Amor.",
-  "permissions": ["tabs"],
+  "permissions": ["tabs", "scripting", "webNavigation", "declarativeContent", "storage"],
   "host_permissions": ["<all_urls>"],
   "action": {
     "default_title": "FudidoFlix Plus — Sync & Cine Amor",
@@ -23,12 +23,6 @@
       "js": ["bridge.js"],
       "run_at": "document_start",
       "all_frames": false
-    },
-    {
-      "matches": ["<all_urls>"],
-      "js": ["iframe-hook.js"],
-      "run_at": "document_idle",
-      "all_frames": true
     }
   ]
 }

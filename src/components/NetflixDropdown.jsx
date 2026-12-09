@@ -18,20 +18,26 @@ export default function NetflixDropdown({
 }) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
 
   const setOpenState = (next) => {
     setOpen(next);
-    if (onOpenChange) onOpenChange(next);
+    if (onOpenChangeRef.current) onOpenChangeRef.current(next);
   };
 
   useEffect(() => {
+    if (!open) return;
     const handleOutside = (e) => {
       if (containerRef.current && !containerRef.current.contains(e.target)) {
         setOpenState(false);
       }
     };
     const handleEsc = (e) => {
-      if (e.key === 'Escape') setOpenState(false);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpenState(false);
+      }
     };
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('keydown', handleEsc);
@@ -39,7 +45,7 @@ export default function NetflixDropdown({
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('keydown', handleEsc);
     };
-  }, []);
+  }, [open]);
 
   const selectedOption = options.find((o) => !o.divider && o.value === value);
   const gridColsClass =
@@ -57,7 +63,7 @@ export default function NetflixDropdown({
           e.stopPropagation();
           setOpenState(!open);
         }}
-        className="w-full flex items-center justify-between gap-2.5 bg-black/85 hover:bg-black text-white text-xs sm:text-sm font-semibold py-2 px-3.5 rounded-[4px] border border-white/30 hover:border-white/55 transition-all cursor-pointer shadow-lg focus:outline-none"
+        className="w-full flex items-center justify-between gap-2.5 bg-black/85 hover:bg-black text-white text-xs sm:text-sm font-semibold py-2 px-3.5 rounded-[4px] border border-white/30 hover:border-white/55 transition-all cursor-pointer shadow-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-white/75"
       >
         <span className="flex items-center gap-2 truncate">
           {selectedOption?.icon && <span className="shrink-0">{selectedOption.icon}</span>}
@@ -72,7 +78,7 @@ export default function NetflixDropdown({
 
       {open && (
         <div
-          className={`absolute top-full mt-1.5 z-[160] bg-[#141414]/95 border border-white/15 rounded-md shadow-[0_18px_45px_rgba(0,0,0,0.9)] backdrop-blur-xl py-1.5 animate-scale-up max-h-[65vh] overflow-y-auto no-scrollbar ${
+          className={`absolute top-full mt-1.5 z-[160] bg-[#141414]/95 border border-white/15 rounded-md shadow-[0_18px_45px_rgba(0,0,0,0.9)] backdrop-blur-xl py-1.5 animate-scale-up max-h-[65vh] max-w-[calc(100vw-2rem)] overflow-y-auto no-scrollbar ${
             align === 'right' ? 'right-0' : 'left-0'
           } ${menuClassName}`}
         >
